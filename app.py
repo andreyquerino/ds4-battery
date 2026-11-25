@@ -1,0 +1,877 @@
+"""Popup elegante de bateria para controles DualShock 4 (PS4) no Windows 11.
+
+Uso:
+  python app.py          -> Abre o pop-up gráfico
+  python app.py --cli    -> Mostra as porcentagens no terminal
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+from datetime import datetime
+from pathlib import Path
+import sys
+import threading
+import tkinter as tk
+from typing import Optional
+
+from ds4_hid import ControllerStatus, get_controller_slots, rename_controller_slot
+
+APP_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = APP_DIR / "assets"
+WINDOW_TITLE = "Controles PS4 — Bateria"
+
+# --- Paleta Windows 11 Dark / PlayStation ---
+BG_WINDOW = "#18191E"
+BG_HEADER = "#18191E"
+BG_CARD_ON = "#22242C"
+BG_CARD_OFF = "#1D1F26"
+BORDER_WINDOW = "#333642"
+BORDER_CARD_ON = "#333747"
+BORDER_CARD_OFF = "#272A34"
+TRACK_BG = "#14161B"
+
+TEXT_PRIMARY = "#F3F4F6"
+TEXT_SECONDARY = "#9CA3AF"
+TEXT_MUTED = "#646B7A"
+
+COLOR_GREEN = "#34D399"
+COLOR_AMBER = "#FBBF24"
+COLOR_RED = "#F87171"
+COLOR_CYAN = "#38BDF8"
+COLOR_BLUE = "#3B82F6"
+COLOR_PURPLE = "#A855F7"
+COLOR_OFFLINE = "#4B5563"
+
+
+def _enable_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _get_work_area() -> tuple[int, int, int, int]:
+    """Retorna a área útil do monitor principal (sem a barra de tarefas)."""
+    rect = wintypes.RECT()
+    SPI_GETWORKAREA = 0x0030
+    if ctypes.windll.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+        return rect.left, rect.top, rect.right, rect.bottom
+    return 0, 0, 1920, 1040
+
+
+def _apply_win11_dwm(hwnd: int) -> None:
+    """Aplica cantos arredondados nativos, sombra suave e borda escura do Windows 11."""
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+        DWMWA_WINDOW_CORNER_PREFERENCE = 33
+        DWMWA_BORDER_COLOR = 34
+
+        dark = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark), ctypes.sizeof(dark)
+        )
+
+        # 2 = DWMWCP_ROUND (cantos arredondados padrão do Win11)
+        corner = ctypes.c_int(2)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(corner), ctypes.sizeof(corner)
+        )
+
+        # Borda sutil estilo Win11 flyout (formato COLORREF = 0x00BBGGRR)
+        border_bgr = ctypes.c_uint32(0x00453E3B)
+        dwmapi.DwmSetWindowAttribute(
+            hwnd, DWMWA_BORDER_COLOR, ctypes.byref(border_bgr), ctypes.sizeof(border_bgr)
+        )
+    except Exception:
+        pass
+
+
+def _focus_existing_window() -> bool:
+    """Se o pop-up já estiver aberto, traz ele para frente em vez de abrir duplicado."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, WINDOW_TITLE)
+        if hwnd:
+            SW_RESTORE = 9
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _battery_color(ctrl: ControllerStatus) -> str:
+    if not ctrl.connected or ctrl.battery_percent is None:
+        return COLOR_OFFLINE
+    if ctrl.charge_error:
+        return COLOR_RED
+    if ctrl.fully_charged:
+        return COLOR_GREEN
+    if ctrl.charging:
+        return COLOR_CYAN
+    pct = ctrl.battery_percent
+    if pct >= 50:
+        return COLOR_GREEN
+    if pct >= 25:
+        return COLOR_AMBER
+    return COLOR_RED
+
+
+def _rounded_rect(
+    canvas: tk.Canvas,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    r: float,
+    **kwargs,
+) -> int:
+    r = min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0)
+    if r <= 0:
+        return canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
+    pts = [
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1,
+        x2, y1 + r,
+        x2, y2 - r,
+        x2, y2,
+        x2 - r, y2,
+        x1 + r, y2,
+        x1, y2,
+        x1, y2 - r,
+        x1, y1 + r,
+        x1, y1,
+    ]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kwargs)
+
+
+def _icon_key_for_controller(ctrl: ControllerStatus) -> str:
+    if not ctrl.connected:
+        return "offline"
+    if ctrl.charging or ctrl.fully_charged:
+        return "charging"
+    accent_map = {
+        "#3B82F6": "blue",
+        "#A855F7": "purple",
+        "#06B6D4": "cyan",
+        "#EC4899": "pink",
+    }
+    return accent_map.get(ctrl.accent.upper(), "blue" if ctrl.slot % 2 == 1 else "purple")
+
+
+class ControllerCard(tk.Frame):
+    """Card elegante de um controle DualShock 4 com barra de bateria e edição de nome."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        icons: dict[str, tk.PhotoImage],
+        on_rename,
+        scale: float = 1.0,
+    ) -> None:
+        super().__init__(parent, bg=BG_WINDOW, bd=0, highlightthickness=0)
+        self._icons = icons
+        self._on_rename = on_rename
+        self._scale = scale
+        self._ctrl: Optional[ControllerStatus] = None
+        self._editing = False
+
+        # Container com borda sutil
+        self.border = tk.Frame(self, bg=BORDER_CARD_OFF, bd=0, highlightthickness=0)
+        self.border.pack(fill="x", expand=True)
+
+        self.inner = tk.Frame(self.border, bg=BG_CARD_OFF, bd=0, highlightthickness=0)
+        self.inner.pack(fill="x", expand=True, padx=1, pady=1)
+
+        # Barra lateral fina de destaque (accent bar)
+        self.accent_bar = tk.Frame(self.inner, bg=BORDER_CARD_OFF, width=3)
+        self.accent_bar.pack(side="left", fill="y")
+
+        # Conteúdo interno
+        pad_x = int(12 * scale)
+        pad_y = int(10 * scale)
+        self.content = tk.Frame(self.inner, bg=BG_CARD_OFF)
+        self.content.pack(side="left", fill="both", expand=True, padx=(pad_x - 2, pad_x), pady=pad_y)
+
+        # Ícone do controle à esquerda
+        self.icon_label = tk.Label(
+            self.content,
+            image=self._icons["offline"],
+            bg=BG_CARD_OFF,
+            bd=0,
+        )
+        self.icon_label.pack(side="left", padx=(0, int(12 * scale)))
+
+        # Coluna direita (info + barra + rodapé)
+        self.info_col = tk.Frame(self.content, bg=BG_CARD_OFF)
+        self.info_col.pack(side="left", fill="both", expand=True)
+
+        # Linha superior: Nome + ícone editar | Porcentagem grande
+        self.top_row = tk.Frame(self.info_col, bg=BG_CARD_OFF)
+        self.top_row.pack(fill="x")
+
+        self.name_frame = tk.Frame(self.top_row, bg=BG_CARD_OFF)
+        self.name_frame.pack(side="left", fill="x", expand=True)
+
+        self.name_label = tk.Label(
+            self.name_frame,
+            text="Controle",
+            font=("Segoe UI Semibold", 11),
+            fg=TEXT_PRIMARY,
+            bg=BG_CARD_OFF,
+            anchor="w",
+            cursor="hand2",
+        )
+        self.name_label.pack(side="left")
+        self.name_label.bind("<Button-1>", self._start_rename)
+
+        self.edit_hint = tk.Label(
+            self.name_frame,
+            text=" ✎",
+            font=("Segoe UI", 9),
+            fg=TEXT_MUTED,
+            bg=BG_CARD_OFF,
+            cursor="hand2",
+        )
+        self.edit_hint.pack(side="left", padx=(2, 0))
+        self.edit_hint.bind("<Button-1>", self._start_rename)
+
+        self.name_entry: Optional[tk.Entry] = None
+
+        self.pct_label = tk.Label(
+            self.top_row,
+            text="--%",
+            font=("Segoe UI Variable Display Bold", 15)
+            if sys.platform == "win32"
+            else ("Segoe UI", 15, "bold"),
+            fg=TEXT_MUTED,
+            bg=BG_CARD_OFF,
+            anchor="e",
+        )
+        self.pct_label.pack(side="right")
+
+        # Linha do meio: Barra de bateria arredondada em Canvas
+        bar_h = int(12 * scale)
+        self.bar_canvas = tk.Canvas(
+            self.info_col,
+            height=bar_h,
+            bg=BG_CARD_OFF,
+            bd=0,
+            highlightthickness=0,
+        )
+        self.bar_canvas.pack(fill="x", pady=(int(7 * scale), int(6 * scale)))
+        self.bar_canvas.bind("<Configure>", lambda _e: self._draw_bar())
+
+        # Linha inferior: status + conexão | serial curto
+        self.bot_row = tk.Frame(self.info_col, bg=BG_CARD_OFF)
+        self.bot_row.pack(fill="x")
+
+        self.status_label = tk.Label(
+            self.bot_row,
+            text="Desconectado",
+            font=("Segoe UI", 9),
+            fg=TEXT_MUTED,
+            bg=BG_CARD_OFF,
+            anchor="w",
+        )
+        self.status_label.pack(side="left")
+
+        self.meta_label = tk.Label(
+            self.bot_row,
+            text="",
+            font=("Consolas", 8),
+            fg=TEXT_MUTED,
+            bg=BG_CARD_OFF,
+            anchor="e",
+        )
+        self.meta_label.pack(side="right")
+
+    def _set_bg_recursive(self, bg: str) -> None:
+        widgets = [
+            self.inner,
+            self.content,
+            self.icon_label,
+            self.info_col,
+            self.top_row,
+            self.name_frame,
+            self.name_label,
+            self.edit_hint,
+            self.pct_label,
+            self.bar_canvas,
+            self.bot_row,
+            self.status_label,
+            self.meta_label,
+        ]
+        for w in widgets:
+            w.configure(bg=bg)
+
+    def _start_rename(self, _event=None) -> None:
+        if self._editing or not self._ctrl:
+            return
+        self._editing = True
+        self.name_label.pack_forget()
+        self.edit_hint.pack_forget()
+
+        entry_bg = "#14161C"
+        self.name_entry = tk.Entry(
+            self.name_frame,
+            font=("Segoe UI Semibold", 10),
+            fg=TEXT_PRIMARY,
+            bg=entry_bg,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=COLOR_BLUE,
+            highlightcolor=COLOR_BLUE,
+            width=16,
+        )
+        self.name_entry.insert(0, self._ctrl.name)
+        self.name_entry.select_range(0, "end")
+        self.name_entry.pack(side="left", ipady=1)
+        self.name_entry.focus_set()
+
+        self.name_entry.bind("<Return>", self._commit_rename)
+        self.name_entry.bind("<Escape>", self._cancel_rename)
+        self.name_entry.bind("<FocusOut>", self._commit_rename)
+
+    def _commit_rename(self, _event=None) -> None:
+        if not self._editing or not self.name_entry or not self._ctrl:
+            return
+        new_name = self.name_entry.get().strip()
+        slot = self._ctrl.slot
+        self._teardown_entry()
+        if new_name and new_name != self._ctrl.name:
+            rename_controller_slot(slot, new_name)
+            self._ctrl.name = new_name
+            self.name_label.configure(text=new_name)
+            if self._on_rename:
+                self._on_rename()
+
+    def _cancel_rename(self, _event=None) -> None:
+        if not self._editing:
+            return
+        self._teardown_entry()
+
+    def _teardown_entry(self) -> None:
+        self._editing = False
+        if self.name_entry is not None:
+            self.name_entry.destroy()
+            self.name_entry = None
+        self.name_label.pack(side="left")
+        self.edit_hint.pack(side="left", padx=(2, 0))
+
+    def update_status(self, ctrl: ControllerStatus) -> None:
+        self._ctrl = ctrl
+        bg = BG_CARD_ON if ctrl.connected else BG_CARD_OFF
+        border_col = BORDER_CARD_ON if ctrl.connected else BORDER_CARD_OFF
+        self.border.configure(bg=border_col)
+        self._set_bg_recursive(bg)
+
+        bar_col = _battery_color(ctrl)
+        accent_col = ctrl.accent if ctrl.connected else BORDER_CARD_OFF
+        if ctrl.connected and (ctrl.charging or ctrl.fully_charged):
+            accent_col = COLOR_GREEN
+        self.accent_bar.configure(bg=accent_col)
+
+        icon_key = _icon_key_for_controller(ctrl)
+        self.icon_label.configure(image=self._icons.get(icon_key, self._icons["offline"]))
+
+        if not self._editing:
+            self.name_label.configure(
+                text=ctrl.name,
+                fg=TEXT_PRIMARY if ctrl.connected else TEXT_SECONDARY,
+            )
+
+        if ctrl.connected:
+            if ctrl.battery_percent is not None:
+                prefix = "⚡ " if ctrl.charging else ""
+                self.pct_label.configure(text=f"{prefix}{ctrl.battery_percent}%", fg=bar_col)
+            else:
+                self.pct_label.configure(text="...%", fg=TEXT_SECONDARY)
+
+            # Texto de status + conexão
+            conn_icon = "Bluetooth" if ctrl.connection == "Bluetooth" else "Cabo USB"
+            if ctrl.fully_charged:
+                st = f"{conn_icon}  •  ✓ Carga completa"
+                st_fg = COLOR_GREEN
+            elif ctrl.charging:
+                st = f"{conn_icon}  •  Carregando"
+                st_fg = COLOR_CYAN
+            elif ctrl.charge_error:
+                st = f"{conn_icon}  •  Erro de carga"
+                st_fg = COLOR_RED
+            elif ctrl.battery_percent is not None and ctrl.battery_percent <= 20:
+                st = f"{conn_icon}  •  Bateria baixa"
+                st_fg = COLOR_RED
+            else:
+                st = f"{conn_icon}  •  {ctrl.status_text}"
+                st_fg = TEXT_SECONDARY
+
+            self.status_label.configure(text=st, fg=st_fg)
+
+            short_id = f"•••{ctrl.serial[-4:]}" if len(ctrl.serial) >= 4 else ""
+            self.meta_label.configure(text=short_id, fg=TEXT_MUTED)
+        else:
+            self.pct_label.configure(text="--%", fg=TEXT_MUTED)
+            if ctrl.last_battery_percent is not None:
+                sub = f"Desconectado  •  Última leitura: {ctrl.last_battery_percent}%"
+            else:
+                sub = "Desconectado  •  Ligue pelo botão PS"
+            self.status_label.configure(text=sub, fg=TEXT_MUTED)
+            short_id = f"•••{ctrl.serial[-4:]}" if len(ctrl.serial) >= 4 else "Aguardando"
+            self.meta_label.configure(text=short_id, fg="#494F5E")
+
+        self._draw_bar()
+
+    def _draw_bar(self) -> None:
+        c = self.bar_canvas
+        c.delete("all")
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 10 or h < 4:
+            return
+
+        r = h / 2.0
+        # Trilha de fundo
+        _rounded_rect(c, 0, 1, w, h - 1, r, fill=TRACK_BG, outline="")
+
+        ctrl = self._ctrl
+        if ctrl and ctrl.connected and ctrl.battery_percent is not None:
+            pct = max(0, min(100, ctrl.battery_percent))
+            fill_col = _battery_color(ctrl)
+            fill_w = max(h, (w * pct) / 100.0) if pct > 0 else 0
+            if fill_w > 0:
+                _rounded_rect(c, 0, 1, fill_w, h - 1, r, fill=fill_col, outline="")
+                # Brilho sutil superior dentro da barra
+                shine_h = max(2, int((h - 2) * 0.35))
+                if fill_w > h:
+                    c.create_line(
+                        r,
+                        2.5,
+                        fill_w - r,
+                        2.5,
+                        fill="#FFFFFF",
+                        stipple="gray25",
+                        width=1,
+                    )
+
+        # Marcadores sutis de 25%, 50%, 75%
+        for frac in (0.25, 0.50, 0.75):
+            tx = w * frac
+            c.create_line(tx, 2, tx, h - 2, fill=BG_CARD_ON, width=1)
+
+
+class DS4BatteryApp:
+    """Janela pop-up principal estilo Windows 11 Flyout."""
+
+    def __init__(self) -> None:
+        _enable_dpi_awareness()
+        self.root = tk.Tk()
+        self.root.title(WINDOW_TITLE)
+        self.root.configure(bg=BG_WINDOW)
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.0)
+
+        dpi = self.root.winfo_fpixels("1i")
+        self.scale = max(1.0, min(dpi / 96.0, 2.0))
+
+        self._dragging = False
+        self._drag_x = 0
+        self._drag_y = 0
+        self._pinned = True
+        self._polling = False
+        self._closed = False
+        self._cards: list[ControllerCard] = []
+
+        self._load_icons()
+        self._build_ui()
+        self._position_bottom_right()
+
+        # Aplica DWM nativo do Win11 após mapear janela
+        self.root.update_idletasks()
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            ctypes.windll.user32.SetWindowTextW(hwnd, WINDOW_TITLE)
+            _apply_win11_dwm(hwnd)
+        except Exception:
+            pass
+
+        # Atalhos de teclado
+        self.root.bind("<Escape>", lambda _e: self.close())
+        self.root.bind("<F5>", lambda _e: self.refresh_async())
+
+        # Primeira leitura + animação de entrada
+        self._fade_in(0.0)
+        self.refresh_async()
+        self._schedule_auto_refresh()
+
+    def _load_icons(self) -> None:
+        if not (ASSETS_DIR / "ds4_blue.png").exists():
+            import generate_assets
+            generate_assets.generate_all()
+
+        self.icons: dict[str, tk.PhotoImage] = {}
+        for key, fname in [
+            ("blue", "ds4_blue.png"),
+            ("purple", "ds4_purple.png"),
+            ("cyan", "ds4_cyan.png"),
+            ("pink", "ds4_pink.png"),
+            ("charging", "ds4_charging.png"),
+            ("offline", "ds4_offline.png"),
+        ]:
+            path = ASSETS_DIR / fname
+            self.icons[key] = tk.PhotoImage(file=str(path))
+
+        ico_png = ASSETS_DIR / "app_icon.png"
+        if ico_png.exists():
+            self._app_icon = tk.PhotoImage(file=str(ico_png))
+            self.root.iconphoto(True, self._app_icon)
+
+    def _build_ui(self) -> None:
+        # Borda externa fina de 1px
+        self.outer = tk.Frame(self.root, bg=BORDER_WINDOW, bd=0, highlightthickness=0)
+        self.outer.pack(fill="both", expand=True)
+
+        self.main = tk.Frame(self.outer, bg=BG_WINDOW, bd=0, highlightthickness=0)
+        self.main.pack(fill="both", expand=True, padx=1, pady=1)
+
+        pad = int(14 * self.scale)
+
+        # --- Cabeçalho arrastável ---
+        self.header = tk.Frame(self.main, bg=BG_HEADER)
+        self.header.pack(fill="x", padx=pad, pady=(int(12 * self.scale), int(8 * self.scale)))
+        self._bind_drag(self.header)
+
+        # Lado esquerdo do cabeçalho: ícone + título
+        title_box = tk.Frame(self.header, bg=BG_HEADER)
+        title_box.pack(side="left")
+        self._bind_drag(title_box)
+
+        self.ps_dot = tk.Canvas(
+            title_box,
+            width=10,
+            height=10,
+            bg=BG_HEADER,
+            bd=0,
+            highlightthickness=0,
+        )
+        self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_BLUE, outline="")
+        self.ps_dot.pack(side="left", padx=(0, 8))
+        self._bind_drag(self.ps_dot)
+
+        self.title_lbl = tk.Label(
+            title_box,
+            text="Controles DualShock 4",
+            font=("Segoe UI Semibold", 11),
+            fg=TEXT_PRIMARY,
+            bg=BG_HEADER,
+        )
+        self.title_lbl.pack(side="left")
+        self._bind_drag(self.title_lbl)
+
+        # Lado direito do cabeçalho: badge contagem + botões
+        actions = tk.Frame(self.header, bg=BG_HEADER)
+        actions.pack(side="right")
+
+        self.count_badge = tk.Label(
+            actions,
+            text="Verificando...",
+            font=("Segoe UI Semibold", 8),
+            fg=TEXT_SECONDARY,
+            bg="#262933",
+            padx=8,
+            pady=2,
+        )
+        self.count_badge.pack(side="left", padx=(0, 8))
+
+        self.refresh_btn = self._make_icon_btn(actions, "↻", self.refresh_async, "Atualizar (F5)")
+        self.refresh_btn.pack(side="left", padx=(0, 3))
+
+        self.close_btn = self._make_icon_btn(
+            actions, "✕", self.close, "Fechar (Esc)", hover_bg="#7F1D1D", hover_fg="#FCA5A5"
+        )
+        self.close_btn.pack(side="left")
+
+        # Divisor sutil
+        tk.Frame(self.main, bg="#252832", height=1).pack(fill="x", padx=pad)
+
+        # --- Container dos cards ---
+        self.cards_frame = tk.Frame(self.main, bg=BG_WINDOW)
+        self.cards_frame.pack(fill="both", expand=True, padx=pad, pady=(int(10 * self.scale), int(6 * self.scale)))
+
+        # Inicializa 2 cards (Controle 1 e Controle 2)
+        self._ensure_card_count(2)
+
+        # --- Rodapé ---
+        self.footer = tk.Frame(self.main, bg=BG_WINDOW)
+        self.footer.pack(fill="x", padx=pad, pady=(int(4 * self.scale), int(10 * self.scale)))
+        self._bind_drag(self.footer)
+
+        self.footer_left = tk.Label(
+            self.footer,
+            text="Lendo controles conectados...",
+            font=("Segoe UI", 8),
+            fg=TEXT_MUTED,
+            bg=BG_WINDOW,
+        )
+        self.footer_left.pack(side="left")
+        self._bind_drag(self.footer_left)
+
+        self.footer_right = tk.Label(
+            self.footer,
+            text="Clique no nome p/ renomear • Esc",
+            font=("Segoe UI", 8),
+            fg="#525866",
+            bg=BG_WINDOW,
+        )
+        self.footer_right.pack(side="right")
+        self._bind_drag(self.footer_right)
+
+    def _make_icon_btn(
+        self,
+        parent: tk.Widget,
+        symbol: str,
+        command,
+        _tooltip: str,
+        hover_bg: str = "#2E313D",
+        hover_fg: str = TEXT_PRIMARY,
+    ) -> tk.Label:
+        btn = tk.Label(
+            parent,
+            text=symbol,
+            font=("Segoe UI", 10),
+            fg=TEXT_SECONDARY,
+            bg=BG_HEADER,
+            width=3,
+            pady=1,
+            cursor="hand2",
+        )
+        btn.bind("<Button-1>", lambda _e: command())
+        btn.bind("<Enter>", lambda _e: btn.configure(bg=hover_bg, fg=hover_fg))
+        btn.bind("<Leave>", lambda _e: btn.configure(bg=BG_HEADER, fg=TEXT_SECONDARY))
+        return btn
+
+    def _bind_drag(self, widget: tk.Widget) -> None:
+        widget.bind("<ButtonPress-1>", self._on_drag_start)
+        widget.bind("<B1-Motion>", self._on_drag_move)
+        widget.bind("<ButtonRelease-1>", self._on_drag_end)
+
+    def _on_drag_start(self, event) -> None:
+        self._dragging = True
+        self._drag_x = event.x_root - self.root.winfo_x()
+        self._drag_y = event.y_root - self.root.winfo_y()
+
+    def _on_drag_move(self, event) -> None:
+        if not self._dragging:
+            return
+        x = event.x_root - self._drag_x
+        y = event.y_root - self._drag_y
+        self.root.geometry(f"+{x}+{y}")
+
+    def _on_drag_end(self, _event) -> None:
+        self._dragging = False
+
+    def _ensure_card_count(self, count: int) -> None:
+        while len(self._cards) < count:
+            card = ControllerCard(
+                self.cards_frame,
+                self.icons,
+                on_rename=self.refresh_async,
+                scale=self.scale,
+            )
+            pad_top = 0 if len(self._cards) == 0 else int(9 * self.scale)
+            card.pack(fill="x", pady=(pad_top, 0))
+            self._cards.append(card)
+        while len(self._cards) > count:
+            card = self._cards.pop()
+            card.destroy()
+
+    def _position_bottom_right(self) -> None:
+        self.root.update_idletasks()
+        win_w = int(436 * self.scale)
+        req_h = self.root.winfo_reqheight()
+        win_h = max(req_h, int(290 * self.scale))
+
+        left, top, right, bottom = _get_work_area()
+        margin = int(14 * self.scale)
+        x = right - win_w - margin
+        y = bottom - win_h - margin
+        self.root.geometry(f"{win_w}x{win_h}+{x}+{y}")
+
+    def _resize_height_keep_bottom(self) -> None:
+        self.root.update_idletasks()
+        cur_w = self.root.winfo_width()
+        cur_h = self.root.winfo_height()
+        req_h = self.root.winfo_reqheight()
+        if abs(req_h - cur_h) > 4:
+            x = self.root.winfo_x()
+            y = self.root.winfo_y() + (cur_h - req_h)
+            self.root.geometry(f"{cur_w}x{req_h}+{x}+{max(10, y)}")
+
+    def _fade_in(self, alpha: float) -> None:
+        if self._closed:
+            return
+        nxt = min(0.985, alpha + 0.14)
+        self.root.attributes("-alpha", nxt)
+        if nxt < 0.985:
+            self.root.after(14, lambda: self._fade_in(nxt))
+
+    def refresh_async(self) -> None:
+        if self._polling or self._closed:
+            return
+        self._polling = True
+        self.refresh_btn.configure(fg=COLOR_CYAN)
+
+        def worker() -> None:
+            try:
+                slots = get_controller_slots(min_slots=2)
+            except Exception:
+                slots = []
+            if not self._closed:
+                self.root.after(0, lambda: self._apply_slots(slots))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_slots(self, slots: list[ControllerStatus]) -> None:
+        self._polling = False
+        if self._closed:
+            return
+        self.refresh_btn.configure(fg=TEXT_SECONDARY)
+
+        if not slots:
+            slots = [
+                ControllerStatus(slot=1, name="Controle 1", connected=False, accent=COLOR_BLUE),
+                ControllerStatus(slot=2, name="Controle 2", connected=False, accent=COLOR_PURPLE),
+            ]
+
+        self._ensure_card_count(len(slots))
+        connected_count = 0
+        for card, ctrl in zip(self._cards, slots):
+            card.update_status(ctrl)
+            if ctrl.connected:
+                connected_count += 1
+
+        if connected_count == 0:
+            self.count_badge.configure(text="○ Nenhum conectado", fg=TEXT_MUTED, bg="#252730")
+            self.ps_dot.delete("all")
+            self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_OFFLINE, outline="")
+        elif connected_count == 1:
+            self.count_badge.configure(text="● 1 conectado", fg=COLOR_GREEN, bg="#143228")
+            self.ps_dot.delete("all")
+            self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_BLUE, outline="")
+        else:
+            self.count_badge.configure(
+                text=f"● {connected_count} conectados", fg=COLOR_GREEN, bg="#143228"
+            )
+            self.ps_dot.delete("all")
+            self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_GREEN, outline="")
+
+        now_str = datetime.now().strftime("%H:%M:%S")
+        self.footer_left.configure(text=f"Atualizado às {now_str} • Auto (3s)")
+        self._resize_height_keep_bottom()
+
+    def _schedule_auto_refresh(self) -> None:
+        if self._closed:
+            return
+        self.root.after(3000, self._auto_tick)
+
+    def _auto_tick(self) -> None:
+        if self._closed:
+            return
+        self.refresh_async()
+        self._schedule_auto_refresh()
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def run_cli() -> int:
+    """Modo terminal com barras de bateria coloridas."""
+    # Habilita ANSI no terminal do Windows
+    try:
+        h = ctypes.windll.kernel32.GetStdHandle(-11)
+        mode = wintypes.DWORD()
+        if ctypes.windll.kernel32.GetConsoleMode(h, ctypes.byref(mode)):
+            ctypes.windll.kernel32.SetConsoleMode(h, mode.value | 0x0004)
+    except Exception:
+        pass
+
+    slots = get_controller_slots(min_slots=2)
+    connected = sum(1 for c in slots if c.connected)
+
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RESET = "\033[0m"
+    GREEN = "\033[92m"
+    YELLOW = "\033[93m"
+    RED = "\033[91m"
+    CYAN = "\033[96m"
+    BLUE = "\033[94m"
+
+    print(f"\n  {BOLD}{BLUE}🎮 Controles DualShock 4{RESET}  {DIM}({connected} conectado{'s' if connected != 1 else ''}){RESET}")
+    print(f"  {DIM}{'─' * 48}{RESET}")
+    for c in slots:
+        if c.connected:
+            pct = c.battery_percent
+            if pct is None:
+                bar = f"{DIM}[{'?' * 12}]{RESET}"
+                pct_str = f"{DIM} ??%{RESET}"
+            else:
+                filled = round(pct / 100 * 12)
+                col = CYAN if c.charging else (GREEN if pct >= 50 else YELLOW if pct >= 25 else RED)
+                bar = f"{col}[{'█' * filled}{'░' * (12 - filled)}]{RESET}"
+                bolt = "⚡" if c.charging else " "
+                pct_str = f"{BOLD}{col}{bolt}{pct:>3}%{RESET}"
+            extra = f"{c.connection} • {c.status_text}"
+            print(f"  {BOLD}{c.name:<14}{RESET} {bar} {pct_str}  {DIM}{extra}{RESET}")
+        else:
+            bar = f"{DIM}[{'·' * 12}]{RESET}"
+            last = f" (Última: {c.last_battery_percent}%)" if c.last_battery_percent is not None else ""
+            print(f"  {DIM}{c.name:<14} {bar}  --%  Desconectado{last}{RESET}")
+    print()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="controles",
+        description="Monitor de bateria para controles DualShock 4 (PS4)",
+    )
+    parser.add_argument(
+        "--cli",
+        "-c",
+        action="store_true",
+        help="Exibe o nível de bateria diretamente no terminal",
+    )
+    args = parser.parse_args()
+
+    if args.cli:
+        return run_cli()
+
+    if _focus_existing_window():
+        return 0
+
+    app = DS4BatteryApp()
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

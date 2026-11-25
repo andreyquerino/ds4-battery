@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+controllers_config.json
+*.zip

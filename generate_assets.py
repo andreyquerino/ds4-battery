@@ -326,10 +326,15 @@ def generate_all() -> None:
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
     specs = [
-        ("ds4_blue.png", 92, 66, "#3B82F6", False, None),
-        ("ds4_purple.png", 92, 66, "#A855F7", False, None),
-        ("ds4_cyan.png", 92, 66, "#06B6D4", False, None),
-        ("ds4_pink.png", 92, 66, "#EC4899", False, None),
+        ("ds4_blue.png", 92, 66, "#0044FF", False, None),
+        ("ds4_purple.png", 92, 66, "#9D00FF", False, None),
+        ("ds4_cyan.png", 92, 66, "#00FFFF", False, None),
+        ("ds4_green.png", 92, 66, "#00FF00", False, None),
+        ("ds4_pink.png", 92, 66, "#FF007F", False, None),
+        ("ds4_red.png", 92, 66, "#FF0000", False, None),
+        ("ds4_orange.png", 92, 66, "#FF4000", False, None),
+        ("ds4_yellow.png", 92, 66, "#FFD500", False, None),
+        ("ds4_white.png", 92, 66, "#FFFFFF", False, None),
         ("ds4_charging.png", 92, 66, "#10B981", False, None),
         ("ds4_offline.png", 92, 66, None, True, None),
     ]

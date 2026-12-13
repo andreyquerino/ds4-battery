@@ -14,6 +14,7 @@ from pathlib import Path
 import struct
 import time
 from typing import Optional
+import zlib
 
 # --- Win32 / HID / SetupAPI bindings ---
 
@@ -150,6 +151,14 @@ kernel32.ReadFile.argtypes = [
     ctypes.POINTER(OVERLAPPED),
 ]
 kernel32.ReadFile.restype = wintypes.BOOL
+kernel32.WriteFile.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    ctypes.POINTER(OVERLAPPED),
+]
+kernel32.WriteFile.restype = wintypes.BOOL
 kernel32.CreateEventW.argtypes = [
     ctypes.c_void_p,
     wintypes.BOOL,
@@ -183,6 +192,8 @@ hid.HidP_GetCaps.argtypes = [ctypes.c_void_p, ctypes.POINTER(HIDP_CAPS)]
 hid.HidP_GetCaps.restype = wintypes.LONG
 hid.HidD_GetFeature.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
 hid.HidD_GetFeature.restype = wintypes.BOOLEAN
+hid.HidD_SetOutputReport.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG]
+hid.HidD_SetOutputReport.restype = wintypes.BOOLEAN
 hid.HidD_FlushQueue.argtypes = [ctypes.c_void_p]
 hid.HidD_FlushQueue.restype = wintypes.BOOLEAN
 
@@ -212,11 +223,33 @@ class ControllerStatus:
 CONFIG_PATH = Path(__file__).resolve().parent / "controllers_config.json"
 
 DEFAULT_ACCENTS = [
-    "#3B82F6",  # PlayStation Blue (Controle 1)
-    "#A855F7",  # Neon Violet (Controle 2)
-    "#06B6D4",  # Cyan (Controle 3)
-    "#EC4899",  # Magenta (Controle 4)
+    "#0044FF",  # Azul intenso (Controle 1)
+    "#9D00FF",  # Roxo intenso (Controle 2)
+    "#00FFFF",  # Ciano intenso (Controle 3)
+    "#FF007F",  # Rosa intenso (Controle 4)
 ]
+
+LIGHTBAR_PRESETS: list[tuple[str, str]] = [
+    ("Azul", "#0000FF"),
+    ("Roxo", "#9D00FF"),
+    ("Ciano", "#00FFFF"),
+    ("Verde", "#00FF00"),
+    ("Rosa", "#FF007F"),
+    ("Vermelho", "#FF0000"),
+    ("Laranja", "#FF4000"),
+    ("Amarelo", "#FFD500"),
+    ("Branco", "#FFFFFF"),
+]
+
+
+def hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    h = hex_color.strip().lstrip("#")
+    if len(h) != 6:
+        return (59, 130, 246)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return (59, 130, 246)
 
 
 def load_config() -> dict:
@@ -260,6 +293,28 @@ def rename_controller_slot(slot: int, new_name: str) -> None:
     save_config(cfg)
 
 
+def set_slot_color(slot: int, hex_color: str) -> None:
+    hex_color = hex_color.strip().upper()
+    if not hex_color.startswith("#"):
+        hex_color = "#" + hex_color
+    if len(hex_color) != 7:
+        return
+    cfg = load_config()
+    entries = cfg.setdefault("controllers", [])
+    while len(entries) < slot:
+        idx = len(entries) + 1
+        entries.append(
+            {
+                "slot": idx,
+                "serial": "",
+                "name": f"Controle {idx}",
+                "accent": DEFAULT_ACCENTS[(idx - 1) % len(DEFAULT_ACCENTS)],
+            }
+        )
+    entries[slot - 1]["accent"] = hex_color
+    save_config(cfg)
+
+
 def _read_report(handle: int, length: int, timeout_ms: int = 500) -> Optional[bytes]:
     if length <= 0:
         return None
@@ -288,6 +343,128 @@ def _read_report(handle: int, length: int, timeout_ms: int = 500) -> Optional[by
         return None
     finally:
         kernel32.CloseHandle(ov.hEvent)
+
+
+def _write_report(handle: int, payload: bytes, timeout_ms: int = 500) -> bool:
+    buf = ctypes.create_string_buffer(payload, len(payload))
+    ov = OVERLAPPED()
+    ov.hEvent = kernel32.CreateEventW(None, True, False, None)
+    if not ov.hEvent:
+        return False
+    try:
+        written = wintypes.DWORD(0)
+        ok = kernel32.WriteFile(
+            handle, buf, len(payload), ctypes.byref(written), ctypes.byref(ov)
+        )
+        err = ctypes.get_last_error()
+        if ok:
+            return True
+        if err == ERROR_IO_PENDING:
+            wait = kernel32.WaitForSingleObject(ov.hEvent, timeout_ms)
+            if wait == WAIT_OBJECT_0:
+                if kernel32.GetOverlappedResult(
+                    handle, ctypes.byref(ov), ctypes.byref(written), False
+                ):
+                    return True
+            else:
+                kernel32.CancelIoEx(handle, ctypes.byref(ov))
+    finally:
+        kernel32.CloseHandle(ov.hEvent)
+
+    # Fallback via control transfer (HidD_SetOutputReport)
+    try:
+        cbuf = ctypes.create_string_buffer(payload, len(payload))
+        return bool(hid.HidD_SetOutputReport(handle, cbuf, len(payload)))
+    except Exception:
+        return False
+
+
+def set_controller_lightbar(
+    path: str,
+    connection: str,
+    hex_color: str,
+    vid: int = SONY_VID,
+    pid: int = 0x09CC,
+) -> bool:
+    """Define a cor RGB da lightbar de um DualShock 4 (Bluetooth ou USB)."""
+    if not path:
+        return False
+
+    r, g, b = hex_to_rgb(hex_color)
+    handle = kernel32.CreateFileW(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        return False
+
+    try:
+        ppd = ctypes.c_void_p()
+        caps = HIDP_CAPS()
+        out_len = 0
+        if hid.HidD_GetPreparsedData(handle, ctypes.byref(ppd)):
+            try:
+                if hid.HidP_GetCaps(ppd, ctypes.byref(caps)) >= 0:
+                    out_len = caps.OutputReportByteLength
+            finally:
+                hid.HidD_FreePreparsedData(ppd)
+
+        is_bt = (connection == "Bluetooth") or ("{00001124-" in path.lower()) or (out_len > 64)
+        is_dualsense = vid == SONY_VID and pid in DUALSENSE_PIDS
+
+        if is_dualsense:
+            if is_bt:
+                pkt_len = max(out_len, 78)
+                pkt = bytearray(pkt_len)
+                pkt[0] = 0x31
+                pkt[1] = 0x02
+                pkt[2] = 0x04  # valid_flag1: lightbar
+                pkt[45] = r
+                pkt[46] = g
+                pkt[47] = b
+                crc = zlib.crc32(b"\xA2" + bytes(pkt[:74])) & 0xFFFFFFFF
+                struct.pack_into("<I", pkt, 74, crc)
+                return _write_report(handle, bytes(pkt))
+            pkt_len = max(out_len, 48)
+            pkt = bytearray(pkt_len)
+            pkt[0] = 0x02
+            pkt[2] = 0x04
+            pkt[45] = r
+            pkt[46] = g
+            pkt[47] = b
+            return _write_report(handle, bytes(pkt))
+
+        # DualShock 4 (original e genéricos)
+        if is_bt:
+            pkt_len = max(out_len, 78)
+            pkt = bytearray(pkt_len)
+            pkt[0] = 0x11
+            pkt[1] = 0xC0  # HID + CRC32
+            pkt[2] = 0x20
+            pkt[3] = 0x07  # habilita rumble + lightbar + flash
+            pkt[8] = r
+            pkt[9] = g
+            pkt[10] = b
+            crc = zlib.crc32(b"\xA2" + bytes(pkt[:74])) & 0xFFFFFFFF
+            struct.pack_into("<I", pkt, 74, crc)
+            return _write_report(handle, bytes(pkt))
+
+        pkt_len = max(out_len, 32)
+        pkt = bytearray(pkt_len)
+        pkt[0] = 0x05
+        pkt[1] = 0x07  # habilita rumble + lightbar + flash
+        pkt[2] = 0x04
+        pkt[6] = r
+        pkt[7] = g
+        pkt[8] = b
+        return _write_report(handle, bytes(pkt))
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _parse_ds4_battery(status0: int) -> tuple[Optional[int], bool, bool, bool, str, int]:

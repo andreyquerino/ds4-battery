@@ -8,6 +8,7 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
@@ -15,9 +16,17 @@ from pathlib import Path
 import sys
 import threading
 import tkinter as tk
+from tkinter import colorchooser
 from typing import Optional
 
-from ds4_hid import ControllerStatus, get_controller_slots, rename_controller_slot
+from ds4_hid import (
+    LIGHTBAR_PRESETS,
+    ControllerStatus,
+    get_controller_slots,
+    rename_controller_slot,
+    set_controller_lightbar,
+    set_slot_color,
+)
 
 APP_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = APP_DIR / "assets"
@@ -159,13 +168,33 @@ def _icon_key_for_controller(ctrl: ControllerStatus) -> str:
         return "offline"
     if ctrl.charging or ctrl.fully_charged:
         return "charging"
+    accent = ctrl.accent.upper()
     accent_map = {
         "#3B82F6": "blue",
+        "#0000FF": "blue",
+        "#0044FF": "blue",
         "#A855F7": "purple",
+        "#9D00FF": "purple",
         "#06B6D4": "cyan",
+        "#00FFFF": "cyan",
+        "#10B981": "green",
+        "#00FF00": "green",
         "#EC4899": "pink",
+        "#FF007F": "pink",
+        "#EF4444": "red",
+        "#FF0000": "red",
+        "#F97316": "orange",
+        "#FF4000": "orange",
+        "#EAB308": "yellow",
+        "#FFD500": "yellow",
+        "#F8FAFC": "white",
+        "#FFFFFF": "white",
     }
-    return accent_map.get(ctrl.accent.upper(), "blue" if ctrl.slot % 2 == 1 else "purple")
+    if accent in accent_map:
+        return accent_map[accent]
+    if accent.startswith("#") and len(accent) == 7:
+        return accent
+    return "blue" if ctrl.slot % 2 == 1 else "purple"
 
 
 class ControllerCard(tk.Frame):
@@ -176,14 +205,19 @@ class ControllerCard(tk.Frame):
         parent: tk.Widget,
         icons: dict[str, tk.PhotoImage],
         on_rename,
+        on_color_change=None,
+        on_toggle_palette=None,
         scale: float = 1.0,
     ) -> None:
         super().__init__(parent, bg=BG_WINDOW, bd=0, highlightthickness=0)
         self._icons = icons
         self._on_rename = on_rename
+        self._on_color_change = on_color_change
+        self._on_toggle_palette = on_toggle_palette
         self._scale = scale
         self._ctrl: Optional[ControllerStatus] = None
         self._editing = False
+        self._palette_open = False
 
         # Container com borda sutil
         self.border = tk.Frame(self, bg=BORDER_CARD_OFF, bd=0, highlightthickness=0)
@@ -202,20 +236,22 @@ class ControllerCard(tk.Frame):
         self.content = tk.Frame(self.inner, bg=BG_CARD_OFF)
         self.content.pack(side="left", fill="both", expand=True, padx=(pad_x - 2, pad_x), pady=pad_y)
 
-        # Ícone do controle à esquerda
+        # Ícone do controle à esquerda (clique para trocar cor do LED)
         self.icon_label = tk.Label(
             self.content,
             image=self._icons["offline"],
             bg=BG_CARD_OFF,
             bd=0,
+            cursor="hand2",
         )
         self.icon_label.pack(side="left", padx=(0, int(12 * scale)))
+        self.icon_label.bind("<Button-1>", self._toggle_palette)
 
         # Coluna direita (info + barra + rodapé)
         self.info_col = tk.Frame(self.content, bg=BG_CARD_OFF)
         self.info_col.pack(side="left", fill="both", expand=True)
 
-        # Linha superior: Nome + ícone editar | Porcentagem grande
+        # Linha superior: Nome + ícone editar + bolinha de cor | Porcentagem grande
         self.top_row = tk.Frame(self.info_col, bg=BG_CARD_OFF)
         self.top_row.pack(fill="x")
 
@@ -244,6 +280,19 @@ class ControllerCard(tk.Frame):
         )
         self.edit_hint.pack(side="left", padx=(2, 0))
         self.edit_hint.bind("<Button-1>", self._start_rename)
+
+        dot_sz = int(14 * scale)
+        self.color_dot = tk.Canvas(
+            self.name_frame,
+            width=dot_sz,
+            height=dot_sz,
+            bg=BG_CARD_OFF,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self.color_dot.pack(side="left", padx=(6, 0))
+        self.color_dot.bind("<Button-1>", self._toggle_palette)
 
         self.name_entry: Optional[tk.Entry] = None
 
@@ -295,6 +344,96 @@ class ControllerCard(tk.Frame):
         )
         self.meta_label.pack(side="right")
 
+        # Paleta inline de cores da lightbar (oculta por padrão)
+        self.palette_frame = tk.Frame(self.info_col, bg=BG_CARD_OFF)
+        self._build_palette()
+
+    def _build_palette(self) -> None:
+        lbl = tk.Label(
+            self.palette_frame,
+            text="LED:",
+            font=("Segoe UI Semibold", 8),
+            fg=TEXT_SECONDARY,
+            bg=BG_CARD_OFF,
+        )
+        lbl.pack(side="left", padx=(0, 6))
+
+        sz = int(15 * self._scale)
+        for name, hex_col in LIGHTBAR_PRESETS:
+            swatch = tk.Canvas(
+                self.palette_frame,
+                width=sz,
+                height=sz,
+                bg=BG_CARD_OFF,
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+            )
+            swatch.create_oval(2, 2, sz - 2, sz - 2, fill=hex_col, outline="#4B5563", width=1)
+            swatch.pack(side="left", padx=2)
+            swatch.bind("<Button-1>", lambda _e, c=hex_col: self._pick_color(c))
+
+        custom_btn = tk.Label(
+            self.palette_frame,
+            text="+",
+            font=("Segoe UI Semibold", 9),
+            fg=TEXT_SECONDARY,
+            bg="#2B2E3A",
+            width=2,
+            cursor="hand2",
+        )
+        custom_btn.pack(side="left", padx=(4, 0))
+        custom_btn.bind("<Button-1>", self._pick_custom_color)
+
+    def _toggle_palette(self, _event=None) -> None:
+        self._palette_open = not self._palette_open
+        if self._palette_open:
+            self.palette_frame.pack(fill="x", pady=(int(7 * self._scale), 0))
+        else:
+            self.palette_frame.pack_forget()
+        if self._on_toggle_palette:
+            self._on_toggle_palette()
+
+    def _resolve_icon(self, ctrl: ControllerStatus) -> tk.PhotoImage:
+        key = _icon_key_for_controller(ctrl)
+        if key in self._icons:
+            return self._icons[key]
+        if key.startswith("#"):
+            try:
+                from generate_assets import render_ds4_png
+
+                png_bytes = render_ds4_png(92, 66, key, dimmed=False, badge_bg_hex=None)
+                img = tk.PhotoImage(data=base64.b64encode(png_bytes).decode("ascii"))
+                self._icons[key] = img
+                return img
+            except Exception:
+                pass
+        return self._icons["blue"]
+
+    def _pick_color(self, hex_color: str) -> None:
+        if not self._ctrl:
+            return
+        self._ctrl.accent = hex_color
+        self._draw_color_dot()
+        self.accent_bar.configure(bg=hex_color if self._ctrl.connected else BORDER_CARD_OFF)
+        self.icon_label.configure(image=self._resolve_icon(self._ctrl))
+        if self._on_color_change:
+            self._on_color_change(self._ctrl, hex_color)
+
+    def _pick_custom_color(self, _event=None) -> None:
+        initial = self._ctrl.accent if self._ctrl else "#0000FF"
+        res = colorchooser.askcolor(color=initial, title="Escolher cor do LED do controle")
+        if res and res[1]:
+            self._pick_color(res[1].upper())
+
+    def _draw_color_dot(self) -> None:
+        c = self.color_dot
+        c.delete("all")
+        w = int(c["width"])
+        h = int(c["height"])
+        col = self._ctrl.accent if self._ctrl else COLOR_BLUE
+        c.create_oval(2, 2, w - 2, h - 2, fill=col, outline="#6B7280", width=1)
+
     def _set_bg_recursive(self, bg: str) -> None:
         widgets = [
             self.inner,
@@ -305,14 +444,21 @@ class ControllerCard(tk.Frame):
             self.name_frame,
             self.name_label,
             self.edit_hint,
+            self.color_dot,
             self.pct_label,
             self.bar_canvas,
             self.bot_row,
             self.status_label,
             self.meta_label,
+            self.palette_frame,
         ]
         for w in widgets:
             w.configure(bg=bg)
+        for child in self.palette_frame.winfo_children():
+            if isinstance(child, tk.Canvas):
+                child.configure(bg=bg)
+            elif isinstance(child, tk.Label) and child.cget("text") != "+":
+                child.configure(bg=bg)
 
     def _start_rename(self, _event=None) -> None:
         if self._editing or not self._ctrl:
@@ -382,8 +528,8 @@ class ControllerCard(tk.Frame):
             accent_col = COLOR_GREEN
         self.accent_bar.configure(bg=accent_col)
 
-        icon_key = _icon_key_for_controller(ctrl)
-        self.icon_label.configure(image=self._icons.get(icon_key, self._icons["offline"]))
+        self.icon_label.configure(image=self._resolve_icon(ctrl))
+        self._draw_color_dot()
 
         if not self._editing:
             self.name_label.configure(
@@ -492,6 +638,7 @@ class DS4BatteryApp:
         self._polling = False
         self._closed = False
         self._cards: list[ControllerCard] = []
+        self._applied_paths: set[str] = set()
 
         self._load_icons()
         self._build_ui()
@@ -516,7 +663,7 @@ class DS4BatteryApp:
         self._schedule_auto_refresh()
 
     def _load_icons(self) -> None:
-        if not (ASSETS_DIR / "ds4_blue.png").exists():
+        if not (ASSETS_DIR / "ds4_yellow.png").exists():
             import generate_assets
             generate_assets.generate_all()
 
@@ -525,7 +672,12 @@ class DS4BatteryApp:
             ("blue", "ds4_blue.png"),
             ("purple", "ds4_purple.png"),
             ("cyan", "ds4_cyan.png"),
+            ("green", "ds4_green.png"),
             ("pink", "ds4_pink.png"),
+            ("red", "ds4_red.png"),
+            ("orange", "ds4_orange.png"),
+            ("yellow", "ds4_yellow.png"),
+            ("white", "ds4_white.png"),
             ("charging", "ds4_charging.png"),
             ("offline", "ds4_offline.png"),
         ]:
@@ -687,6 +839,8 @@ class DS4BatteryApp:
                 self.cards_frame,
                 self.icons,
                 on_rename=self.refresh_async,
+                on_color_change=self._on_color_change,
+                on_toggle_palette=self._resize_height_keep_bottom,
                 scale=self.scale,
             )
             pad_top = 0 if len(self._cards) == 0 else int(9 * self.scale)
@@ -695,6 +849,22 @@ class DS4BatteryApp:
         while len(self._cards) > count:
             card = self._cards.pop()
             card.destroy()
+
+    def _on_color_change(self, ctrl: ControllerStatus, hex_color: str) -> None:
+        set_slot_color(ctrl.slot, hex_color)
+        if ctrl.connected and ctrl.path:
+            self._apply_lightbar_async(ctrl, hex_color)
+
+    def _apply_lightbar_async(self, ctrl: ControllerStatus, hex_color: str) -> None:
+        path = ctrl.path
+        conn = ctrl.connection
+        vid = ctrl.vid
+        pid = ctrl.pid
+
+        def worker() -> None:
+            set_controller_lightbar(path, conn, hex_color, vid=vid, pid=pid)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _position_bottom_right(self) -> None:
         self.root.update_idletasks()
@@ -756,10 +926,17 @@ class DS4BatteryApp:
 
         self._ensure_card_count(len(slots))
         connected_count = 0
+        current_paths: set[str] = set()
         for card, ctrl in zip(self._cards, slots):
             card.update_status(ctrl)
             if ctrl.connected:
                 connected_count += 1
+                if ctrl.path:
+                    current_paths.add(ctrl.path)
+                    if ctrl.path not in self._applied_paths:
+                        self._applied_paths.add(ctrl.path)
+                        self._apply_lightbar_async(ctrl, ctrl.accent)
+        self._applied_paths.intersection_update(current_paths)
 
         if connected_count == 0:
             self.count_badge.configure(text="○ Nenhum conectado", fg=TEXT_MUTED, bg="#252730")
@@ -849,6 +1026,17 @@ def run_cli() -> int:
     return 0
 
 
+def _resolve_color_arg(val: str) -> Optional[str]:
+    v = val.strip().lower()
+    for name, hex_col in LIGHTBAR_PRESETS:
+        if v == name.lower():
+            return hex_col
+    h = v.lstrip("#")
+    if len(h) == 6 and all(c in "0123456789abcdef" for c in h):
+        return "#" + h.upper()
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="controles",
@@ -860,7 +1048,39 @@ def main() -> int:
         action="store_true",
         help="Exibe o nível de bateria diretamente no terminal",
     )
+    parser.add_argument(
+        "--cor",
+        "--color",
+        nargs=2,
+        metavar=("CONTROLE", "COR"),
+        help="Define a cor do LED de um controle (ex: --cor 1 azul ou --cor 2 #EF4444)",
+    )
     args = parser.parse_args()
+
+    if args.cor:
+        slot_str, color_str = args.cor
+        try:
+            slot_num = int(slot_str)
+        except ValueError:
+            print(f"Slot inválido: {slot_str}. Use 1, 2, etc.")
+            return 1
+        hex_col = _resolve_color_arg(color_str)
+        if not hex_col:
+            nomes = ", ".join(n.lower() for n, _ in LIGHTBAR_PRESETS)
+            print(f"Cor inválida: {color_str}. Use um hex (#FF0000) ou: {nomes}")
+            return 1
+        set_slot_color(slot_num, hex_col)
+        slots = get_controller_slots(min_slots=max(2, slot_num))
+        target = next((c for c in slots if c.slot == slot_num), None)
+        if target and target.connected and target.path:
+            ok = set_controller_lightbar(
+                target.path, target.connection, hex_col, vid=target.vid, pid=target.pid
+            )
+            estado = "aplicada no controle" if ok else "salva (controle não respondeu ao LED)"
+        else:
+            estado = "salva (será aplicada quando o controle conectar)"
+        print(f"Cor {hex_col} {estado} para Controle {slot_num}.")
+        return 0
 
     if args.cli:
         return run_cli()

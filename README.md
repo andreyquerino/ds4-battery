@@ -29,7 +29,8 @@ Este projeto faz essa leitura diretamente via `ctypes` (`setupapi.dll`, `hid.dll
 - **Atualização automática:** verifica os controles a cada **3 segundos** (ao ligar o controle pelo botão PS ou plugar o cabo USB, o card atualiza sozinho).
 - **Memória da última leitura:** salva os controles reconhecidos e a última porcentagem lida em `controllers_config.json`.
 - **Nomes personalizados:** clique no nome do controle (`Controle 1 ✎`) para renomeá-lo.
-- **Modo Terminal (`--cli`):** exibe barras de bateria coloridas direto no PowerShell/CMD.
+- **Cor da Lightbar (LED):** clique no ícone do controle ou na bolinha colorida ao lado do nome para escolher entre 9 cores intensas (**Azul, Roxo, Ciano, Verde, Rosa, Vermelho, Laranja, Amarelo, Branco**) ou qualquer cor personalizada no botão **`+`**. O desenho do controle no pop-up acompanha a cor escolhida, e ela fica salva para ser aplicada automaticamente ao conectar!
+- **Modo Terminal (`--cli` / `--cor`):** exibe barras de bateria coloridas direto no PowerShell/CMD ou muda a cor do LED pelo terminal.
 - **Ícones gerados via código:** o script `generate_assets.py` desenha os ícones `.png` e `.ico` do DualShock 4 matematicamente, sem precisar de arquivos externos.
 
 ---
@@ -76,11 +77,16 @@ ds4bat
 
 # Exibe as porcentagens direto no terminal
 controles --cli
+
+# Altera a cor do LED de um controle (ex: Controle 1 azul, Controle 2 vermelho)
+controles --cor 1 azul
+controles --cor 2 #EF4444
 ```
 
 *(Nota: se você já estava com um terminal aberto antes de rodar o instalador, abra um novo terminal para carregar o `PATH` atualizado.)*
 
 ### Atalhos dentro do Pop-up
+- **Clique na bolinha de cor ou no ícone do controle**: abre a paleta de cores do LED (e o botão `+` para cor personalizada).
 - **Clique no nome (`Controle 1 ✎`)**: renomeia o controle (`Enter` salva, `Esc` cancela).
 - **`F5` ou botão `↻`**: força uma atualização imediata.
 - **`Esc` ou botão `✕`**: fecha o pop-up.

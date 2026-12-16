@@ -197,6 +197,42 @@ hid.HidD_SetOutputReport.restype = wintypes.BOOLEAN
 hid.HidD_FlushQueue.argtypes = [ctypes.c_void_p]
 hid.HidD_FlushQueue.restype = wintypes.BOOLEAN
 
+IOCTL_BTH_DISCONNECT_DEVICE = 0x41000C
+
+
+class BLUETOOTH_FIND_RADIO_PARAMS(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD)]
+
+
+kernel32.DeviceIoControl.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    ctypes.c_void_p,
+]
+kernel32.DeviceIoControl.restype = wintypes.BOOL
+
+try:
+    bthprops = ctypes.WinDLL("BluetoothAPIs.dll", use_last_error=True)
+    bthprops.BluetoothFindFirstRadio.argtypes = [
+        ctypes.POINTER(BLUETOOTH_FIND_RADIO_PARAMS),
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    bthprops.BluetoothFindFirstRadio.restype = ctypes.c_void_p
+    bthprops.BluetoothFindNextRadio.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    bthprops.BluetoothFindNextRadio.restype = wintypes.BOOL
+    bthprops.BluetoothFindRadioClose.argtypes = [ctypes.c_void_p]
+    bthprops.BluetoothFindRadioClose.restype = wintypes.BOOL
+except OSError:
+    bthprops = None
+
 
 @dataclass
 class ControllerStatus:
@@ -465,6 +501,59 @@ def set_controller_lightbar(
         return _write_report(handle, bytes(pkt))
     finally:
         kernel32.CloseHandle(handle)
+
+
+def disconnect_bluetooth_controller(serial_or_mac: str) -> tuple[bool, str]:
+    """Desconecta o controle do adaptador Bluetooth do Windows, fazendo-o desligar."""
+    if bthprops is None:
+        return False, "API Bluetooth do Windows indisponível"
+
+    clean = serial_or_mac.strip().replace(":", "").replace("-", "").replace(" ", "")
+    if len(clean) != 12:
+        return False, "Endereço Bluetooth inválido"
+    try:
+        bt_addr = int(clean, 16)
+    except ValueError:
+        return False, "Endereço Bluetooth inválido"
+
+    params = BLUETOOTH_FIND_RADIO_PARAMS(ctypes.sizeof(BLUETOOTH_FIND_RADIO_PARAMS))
+    h_radio = wintypes.HANDLE()
+    h_find = bthprops.BluetoothFindFirstRadio(ctypes.byref(params), ctypes.byref(h_radio))
+    if not h_find:
+        return False, "Nenhum adaptador Bluetooth encontrado"
+
+    in_buf = ctypes.create_string_buffer(struct.pack("<Q", bt_addr), 8)
+    last_err = 0
+    try:
+        while True:
+            try:
+                bytes_ret = wintypes.DWORD(0)
+                ok = kernel32.DeviceIoControl(
+                    h_radio,
+                    IOCTL_BTH_DISCONNECT_DEVICE,
+                    in_buf,
+                    8,
+                    None,
+                    0,
+                    ctypes.byref(bytes_ret),
+                    None,
+                )
+                if ok:
+                    return True, "Desconectado (o controle desligará em ~2s)"
+                last_err = ctypes.get_last_error()
+            finally:
+                if h_radio.value:
+                    kernel32.CloseHandle(h_radio)
+                    h_radio = wintypes.HANDLE()
+
+            if not bthprops.BluetoothFindNextRadio(h_find, ctypes.byref(h_radio)):
+                break
+    finally:
+        bthprops.BluetoothFindRadioClose(h_find)
+
+    if last_err == 1167:
+        return False, "Controle já desconectado"
+    return False, f"Falha ao desconectar (código {last_err})"
 
 
 def _parse_ds4_battery(status0: int) -> tuple[Optional[int], bool, bool, bool, str, int]:

@@ -22,6 +22,7 @@ from typing import Optional
 from ds4_hid import (
     LIGHTBAR_PRESETS,
     ControllerStatus,
+    disconnect_bluetooth_controller,
     get_controller_slots,
     rename_controller_slot,
     set_controller_lightbar,
@@ -207,6 +208,7 @@ class ControllerCard(tk.Frame):
         on_rename,
         on_color_change=None,
         on_toggle_palette=None,
+        on_power_off=None,
         scale: float = 1.0,
     ) -> None:
         super().__init__(parent, bg=BG_WINDOW, bd=0, highlightthickness=0)
@@ -214,10 +216,12 @@ class ControllerCard(tk.Frame):
         self._on_rename = on_rename
         self._on_color_change = on_color_change
         self._on_toggle_palette = on_toggle_palette
+        self._on_power_off = on_power_off
         self._scale = scale
         self._ctrl: Optional[ControllerStatus] = None
         self._editing = False
         self._palette_open = False
+        self._powering_off = False
 
         # Container com borda sutil
         self.border = tk.Frame(self, bg=BORDER_CARD_OFF, bd=0, highlightthickness=0)
@@ -344,6 +348,30 @@ class ControllerCard(tk.Frame):
         )
         self.meta_label.pack(side="right")
 
+        self.power_btn = tk.Label(
+            self.bot_row,
+            text="⏻ Desligar",
+            font=("Segoe UI Semibold", 8),
+            fg="#F87171",
+            bg="#2D1F26",
+            padx=7,
+            pady=1,
+            cursor="hand2",
+        )
+        self.power_btn.bind("<Button-1>", self._trigger_power_off)
+        self.power_btn.bind(
+            "<Enter>",
+            lambda _e: self.power_btn.configure(bg="#45222C", fg="#FCA5A5")
+            if not self._powering_off
+            else None,
+        )
+        self.power_btn.bind(
+            "<Leave>",
+            lambda _e: self.power_btn.configure(bg="#2D1F26", fg="#F87171")
+            if not self._powering_off
+            else None,
+        )
+
         # Paleta inline de cores da lightbar (oculta por padrão)
         self.palette_frame = tk.Frame(self.info_col, bg=BG_CARD_OFF)
         self._build_palette()
@@ -425,6 +453,14 @@ class ControllerCard(tk.Frame):
         res = colorchooser.askcolor(color=initial, title="Escolher cor do LED do controle")
         if res and res[1]:
             self._pick_color(res[1].upper())
+
+    def _trigger_power_off(self, _event=None) -> None:
+        if self._powering_off or not self._ctrl or not self._ctrl.connected:
+            return
+        self._powering_off = True
+        self.power_btn.configure(text="Desligando...", fg=TEXT_SECONDARY, bg="#262933")
+        if self._on_power_off:
+            self._on_power_off(self._ctrl)
 
     def _draw_color_dot(self) -> None:
         c = self.color_dot
@@ -565,8 +601,19 @@ class ControllerCard(tk.Frame):
             self.status_label.configure(text=st, fg=st_fg)
 
             short_id = f"•••{ctrl.serial[-4:]}" if len(ctrl.serial) >= 4 else ""
-            self.meta_label.configure(text=short_id, fg=TEXT_MUTED)
+            if ctrl.connection == "Bluetooth" and ctrl.serial:
+                if not self._powering_off:
+                    self.power_btn.configure(
+                        text="⏻ Desligar", fg="#F87171", bg="#2D1F26"
+                    )
+                self.power_btn.pack(side="right", padx=(6, 0))
+                self.meta_label.configure(text=short_id, fg=TEXT_MUTED)
+            else:
+                self.power_btn.pack_forget()
+                self.meta_label.configure(text=short_id, fg=TEXT_MUTED)
         else:
+            self._powering_off = False
+            self.power_btn.pack_forget()
             self.pct_label.configure(text="--%", fg=TEXT_MUTED)
             if ctrl.last_battery_percent is not None:
                 sub = f"Desconectado  •  Última leitura: {ctrl.last_battery_percent}%"
@@ -841,6 +888,7 @@ class DS4BatteryApp:
                 on_rename=self.refresh_async,
                 on_color_change=self._on_color_change,
                 on_toggle_palette=self._resize_height_keep_bottom,
+                on_power_off=self._on_power_off,
                 scale=self.scale,
             )
             pad_top = 0 if len(self._cards) == 0 else int(9 * self.scale)
@@ -865,6 +913,33 @@ class DS4BatteryApp:
             set_controller_lightbar(path, conn, hex_color, vid=vid, pid=pid)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_power_off(self, ctrl: ControllerStatus) -> None:
+        serial = ctrl.serial
+        name = ctrl.name
+
+        def worker() -> None:
+            ok, msg = disconnect_bluetooth_controller(serial)
+            if not self._closed:
+                self.root.after(
+                    0,
+                    lambda: self._after_power_off(name, ok, msg),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_power_off(self, name: str, ok: bool, msg: str) -> None:
+        if self._closed:
+            return
+        if ok:
+            self.footer_left.configure(text=f"{name}: desligando...")
+            self.root.after(700, self.refresh_async)
+        else:
+            self.footer_left.configure(text=f"{name}: {msg}")
+            for card in self._cards:
+                if card._ctrl and card._ctrl.name == name:
+                    card._powering_off = False
+            self.refresh_async()
 
     def _position_bottom_right(self) -> None:
         self.root.update_idletasks()
@@ -1055,7 +1130,38 @@ def main() -> int:
         metavar=("CONTROLE", "COR"),
         help="Define a cor do LED de um controle (ex: --cor 1 azul ou --cor 2 #EF4444)",
     )
+    parser.add_argument(
+        "--desligar",
+        "--off",
+        metavar="CONTROLE",
+        help="Desconecta/desliga um controle Bluetooth (ex: --desligar 1 ou --desligar todos)",
+    )
     args = parser.parse_args()
+
+    if args.desligar:
+        alvo = args.desligar.strip().lower()
+        slots = get_controller_slots(min_slots=2)
+        if alvo in ("todos", "all", "*"):
+            targets = [c for c in slots if c.connected and c.connection == "Bluetooth"]
+        else:
+            try:
+                slot_num = int(alvo)
+            except ValueError:
+                print(f"Controle inválido: {args.desligar}. Use 1, 2 ou 'todos'.")
+                return 1
+            targets = [c for c in slots if c.slot == slot_num]
+        if not targets:
+            print("Nenhum controle Bluetooth conectado encontrado.")
+            return 0
+        for c in targets:
+            if not c.connected:
+                print(f"{c.name}: já está desconectado.")
+            elif c.connection != "Bluetooth":
+                print(f"{c.name}: conectado via USB (desconecte o cabo para desligar).")
+            else:
+                ok, msg = disconnect_bluetooth_controller(c.serial)
+                print(f"{c.name}: {msg}")
+        return 0
 
     if args.cor:
         slot_str, color_str = args.cor

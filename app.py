@@ -208,7 +208,6 @@ class ControllerCard(tk.Frame):
         on_rename,
         on_color_change=None,
         on_toggle_palette=None,
-        on_power_off=None,
         scale: float = 1.0,
     ) -> None:
         super().__init__(parent, bg=BG_WINDOW, bd=0, highlightthickness=0)
@@ -216,29 +215,37 @@ class ControllerCard(tk.Frame):
         self._on_rename = on_rename
         self._on_color_change = on_color_change
         self._on_toggle_palette = on_toggle_palette
-        self._on_power_off = on_power_off
         self._scale = scale
         self._ctrl: Optional[ControllerStatus] = None
         self._editing = False
         self._palette_open = False
-        self._powering_off = False
+        self._card_bg = BG_CARD_OFF
+        self._border_col = BORDER_CARD_OFF
+        self._accent_col = BORDER_CARD_OFF
 
-        # Container com borda sutil
-        self.border = tk.Frame(self, bg=BORDER_CARD_OFF, bd=0, highlightthickness=0)
-        self.border.pack(fill="x", expand=True)
+        self._pad_y = int(10 * scale)
+        self._left_pad = int(14 * scale)
+        self._right_pad = int(12 * scale)
 
-        self.inner = tk.Frame(self.border, bg=BG_CARD_OFF, bd=0, highlightthickness=0)
-        self.inner.pack(fill="x", expand=True, padx=1, pady=1)
+        self.card_canvas = tk.Canvas(
+            self,
+            bg=BG_WINDOW,
+            bd=0,
+            highlightthickness=0,
+            height=int(86 * scale),
+        )
+        self.card_canvas.pack(fill="x", expand=True)
 
-        # Barra lateral fina de destaque (accent bar)
-        self.accent_bar = tk.Frame(self.inner, bg=BORDER_CARD_OFF, width=3)
-        self.accent_bar.pack(side="left", fill="y")
-
-        # Conteúdo interno
-        pad_x = int(12 * scale)
-        pad_y = int(10 * scale)
-        self.content = tk.Frame(self.inner, bg=BG_CARD_OFF)
-        self.content.pack(side="left", fill="both", expand=True, padx=(pad_x - 2, pad_x), pady=pad_y)
+        # Conteúdo interno dentro do Canvas arredondado
+        self.content = tk.Frame(self.card_canvas, bg=BG_CARD_OFF)
+        self._card_win = self.card_canvas.create_window(
+            self._left_pad,
+            self._pad_y,
+            anchor="nw",
+            window=self.content,
+        )
+        self.card_canvas.bind("<Configure>", lambda _e: self._draw_card_bg())
+        self.content.bind("<Configure>", lambda _e: self._sync_card_height())
 
         # Ícone do controle à esquerda (clique para trocar cor do LED)
         self.icon_label = tk.Label(
@@ -348,30 +355,6 @@ class ControllerCard(tk.Frame):
         )
         self.meta_label.pack(side="right")
 
-        self.power_btn = tk.Label(
-            self.bot_row,
-            text="⏻ Desligar",
-            font=("Segoe UI Semibold", 8),
-            fg="#F87171",
-            bg="#2D1F26",
-            padx=7,
-            pady=1,
-            cursor="hand2",
-        )
-        self.power_btn.bind("<Button-1>", self._trigger_power_off)
-        self.power_btn.bind(
-            "<Enter>",
-            lambda _e: self.power_btn.configure(bg="#45222C", fg="#FCA5A5")
-            if not self._powering_off
-            else None,
-        )
-        self.power_btn.bind(
-            "<Leave>",
-            lambda _e: self.power_btn.configure(bg="#2D1F26", fg="#F87171")
-            if not self._powering_off
-            else None,
-        )
-
         # Paleta inline de cores da lightbar (oculta por padrão)
         self.palette_frame = tk.Frame(self.info_col, bg=BG_CARD_OFF)
         self._build_palette()
@@ -419,6 +402,8 @@ class ControllerCard(tk.Frame):
             self.palette_frame.pack(fill="x", pady=(int(7 * self._scale), 0))
         else:
             self.palette_frame.pack_forget()
+        self.content.update_idletasks()
+        self._sync_card_height()
         if self._on_toggle_palette:
             self._on_toggle_palette()
 
@@ -443,7 +428,8 @@ class ControllerCard(tk.Frame):
             return
         self._ctrl.accent = hex_color
         self._draw_color_dot()
-        self.accent_bar.configure(bg=hex_color if self._ctrl.connected else BORDER_CARD_OFF)
+        self._accent_col = hex_color if self._ctrl.connected else BORDER_CARD_OFF
+        self._draw_card_bg()
         self.icon_label.configure(image=self._resolve_icon(self._ctrl))
         if self._on_color_change:
             self._on_color_change(self._ctrl, hex_color)
@@ -454,13 +440,48 @@ class ControllerCard(tk.Frame):
         if res and res[1]:
             self._pick_color(res[1].upper())
 
-    def _trigger_power_off(self, _event=None) -> None:
-        if self._powering_off or not self._ctrl or not self._ctrl.connected:
+    def _sync_card_height(self) -> None:
+        req_h = max(int(86 * self._scale), self.content.winfo_reqheight() + 2 * self._pad_y)
+        cur_h = int(float(self.card_canvas.cget("height")))
+        if abs(req_h - cur_h) > 1:
+            self.card_canvas.configure(height=req_h)
+        self._draw_card_bg()
+
+    def _draw_card_bg(self) -> None:
+        c = self.card_canvas
+        w = c.winfo_width()
+        h = c.winfo_height()
+        if w < 20 or h < 20:
             return
-        self._powering_off = True
-        self.power_btn.configure(text="Desligando...", fg=TEXT_SECONDARY, bg="#262933")
-        if self._on_power_off:
-            self._on_power_off(self._ctrl)
+        c.itemconfigure(self._card_win, width=max(100, w - self._left_pad - self._right_pad))
+        c.delete("bg")
+        r = 8.0 * self._scale
+        _rounded_rect(
+            c,
+            1,
+            1,
+            w - 1,
+            h - 1,
+            r,
+            fill=self._card_bg,
+            outline=self._border_col,
+            width=1,
+            tags="bg",
+        )
+        # Barra lateral arredondada dentro do card
+        bar_w = max(3, int(3.5 * self._scale))
+        _rounded_rect(
+            c,
+            3,
+            7,
+            3 + bar_w,
+            h - 7,
+            bar_w / 2.0,
+            fill=self._accent_col,
+            outline="",
+            tags="bg",
+        )
+        c.tag_lower("bg")
 
     def _draw_color_dot(self) -> None:
         c = self.color_dot
@@ -472,7 +493,6 @@ class ControllerCard(tk.Frame):
 
     def _set_bg_recursive(self, bg: str) -> None:
         widgets = [
-            self.inner,
             self.content,
             self.icon_label,
             self.info_col,
@@ -555,14 +575,16 @@ class ControllerCard(tk.Frame):
         self._ctrl = ctrl
         bg = BG_CARD_ON if ctrl.connected else BG_CARD_OFF
         border_col = BORDER_CARD_ON if ctrl.connected else BORDER_CARD_OFF
-        self.border.configure(bg=border_col)
+        self._card_bg = bg
+        self._border_col = border_col
         self._set_bg_recursive(bg)
 
         bar_col = _battery_color(ctrl)
         accent_col = ctrl.accent if ctrl.connected else BORDER_CARD_OFF
         if ctrl.connected and (ctrl.charging or ctrl.fully_charged):
             accent_col = COLOR_GREEN
-        self.accent_bar.configure(bg=accent_col)
+        self._accent_col = accent_col
+        self._draw_card_bg()
 
         self.icon_label.configure(image=self._resolve_icon(ctrl))
         self._draw_color_dot()
@@ -601,19 +623,8 @@ class ControllerCard(tk.Frame):
             self.status_label.configure(text=st, fg=st_fg)
 
             short_id = f"•••{ctrl.serial[-4:]}" if len(ctrl.serial) >= 4 else ""
-            if ctrl.connection == "Bluetooth" and ctrl.serial:
-                if not self._powering_off:
-                    self.power_btn.configure(
-                        text="⏻ Desligar", fg="#F87171", bg="#2D1F26"
-                    )
-                self.power_btn.pack(side="right", padx=(6, 0))
-                self.meta_label.configure(text=short_id, fg=TEXT_MUTED)
-            else:
-                self.power_btn.pack_forget()
-                self.meta_label.configure(text=short_id, fg=TEXT_MUTED)
+            self.meta_label.configure(text=short_id, fg=TEXT_MUTED)
         else:
-            self._powering_off = False
-            self.power_btn.pack_forget()
             self.pct_label.configure(text="--%", fg=TEXT_MUTED)
             if ctrl.last_battery_percent is not None:
                 sub = f"Desconectado  •  Última leitura: {ctrl.last_battery_percent}%"
@@ -737,12 +748,9 @@ class DS4BatteryApp:
             self.root.iconphoto(True, self._app_icon)
 
     def _build_ui(self) -> None:
-        # Borda externa fina de 1px
-        self.outer = tk.Frame(self.root, bg=BORDER_WINDOW, bd=0, highlightthickness=0)
-        self.outer.pack(fill="both", expand=True)
-
-        self.main = tk.Frame(self.outer, bg=BG_WINDOW, bd=0, highlightthickness=0)
-        self.main.pack(fill="both", expand=True, padx=1, pady=1)
+        # Janela principal sem borda quadrada (Win11 DWM aplica cantos arredondados e borda)
+        self.main = tk.Frame(self.root, bg=BG_WINDOW, bd=0, highlightthickness=0)
+        self.main.pack(fill="both", expand=True)
 
         pad = int(14 * self.scale)
 
@@ -778,20 +786,36 @@ class DS4BatteryApp:
         self.title_lbl.pack(side="left")
         self._bind_drag(self.title_lbl)
 
-        # Lado direito do cabeçalho: badge contagem + botões
+        # Lado direito do cabeçalho: badge contagem + desligar todos + botões
         actions = tk.Frame(self.header, bg=BG_HEADER)
         actions.pack(side="right")
 
-        self.count_badge = tk.Label(
+        self.power_all_btn = tk.Canvas(
             actions,
-            text="Verificando...",
-            font=("Segoe UI Semibold", 8),
-            fg=TEXT_SECONDARY,
-            bg="#262933",
-            padx=8,
-            pady=2,
+            width=int(78 * self.scale),
+            height=int(22 * self.scale),
+            bg=BG_HEADER,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
         )
-        self.count_badge.pack(side="left", padx=(0, 8))
+        self._power_all_hover = False
+        self._power_all_busy = False
+        self._draw_power_all_btn()
+        self.power_all_btn.bind("<Button-1>", lambda _e: self._on_power_off_all())
+        self.power_all_btn.bind("<Enter>", lambda _e: self._set_power_all_hover(True))
+        self.power_all_btn.bind("<Leave>", lambda _e: self._set_power_all_hover(False))
+
+        self.count_badge = tk.Canvas(
+            actions,
+            width=int(112 * self.scale),
+            height=int(22 * self.scale),
+            bg=BG_HEADER,
+            bd=0,
+            highlightthickness=0,
+        )
+        self._draw_count_badge("Verificando...", TEXT_SECONDARY, "#262933")
+        self.count_badge.pack(side="left", padx=(0, 6))
 
         self.refresh_btn = self._make_icon_btn(actions, "↻", self.refresh_async, "Atualizar (F5)")
         self.refresh_btn.pack(side="left", padx=(0, 3))
@@ -880,6 +904,46 @@ class DS4BatteryApp:
     def _on_drag_end(self, _event) -> None:
         self._dragging = False
 
+    def _draw_count_badge(self, text: str, fg: str, bg: str) -> None:
+        c = self.count_badge
+        c.delete("all")
+        w = max(int(108 * self.scale), len(text) * int(6.5 * self.scale) + int(18 * self.scale))
+        h = int(22 * self.scale)
+        c.configure(width=w, height=h)
+        _rounded_rect(c, 0, 0, w, h, 6 * self.scale, fill=bg, outline="")
+        c.create_text(
+            w / 2.0,
+            h / 2.0,
+            text=text,
+            fill=fg,
+            font=("Segoe UI Semibold", 8),
+        )
+
+    def _draw_power_all_btn(self) -> None:
+        c = self.power_all_btn
+        c.delete("all")
+        w = int(78 * self.scale)
+        h = int(22 * self.scale)
+        c.configure(width=w, height=h)
+        if self._power_all_busy:
+            bg, fg, txt = "#262933", TEXT_SECONDARY, "Desligando..."
+        elif self._power_all_hover:
+            bg, fg, txt = "#45222C", "#FCA5A5", "⏻ Desligar"
+        else:
+            bg, fg, txt = "#2D1F26", "#F87171", "⏻ Desligar"
+        _rounded_rect(c, 0, 0, w, h, 6 * self.scale, fill=bg, outline="")
+        c.create_text(
+            w / 2.0,
+            h / 2.0,
+            text=txt,
+            fill=fg,
+            font=("Segoe UI Semibold", 8),
+        )
+
+    def _set_power_all_hover(self, hovering: bool) -> None:
+        self._power_all_hover = hovering
+        self._draw_power_all_btn()
+
     def _ensure_card_count(self, count: int) -> None:
         while len(self._cards) < count:
             card = ControllerCard(
@@ -888,7 +952,6 @@ class DS4BatteryApp:
                 on_rename=self.refresh_async,
                 on_color_change=self._on_color_change,
                 on_toggle_palette=self._resize_height_keep_bottom,
-                on_power_off=self._on_power_off,
                 scale=self.scale,
             )
             pad_top = 0 if len(self._cards) == 0 else int(9 * self.scale)
@@ -914,31 +977,43 @@ class DS4BatteryApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_power_off(self, ctrl: ControllerStatus) -> None:
-        serial = ctrl.serial
-        name = ctrl.name
+    def _on_power_off_all(self) -> None:
+        if self._power_all_busy:
+            return
+        targets = [
+            card._ctrl
+            for card in self._cards
+            if card._ctrl and card._ctrl.connected and card._ctrl.connection == "Bluetooth" and card._ctrl.serial
+        ]
+        if not targets:
+            return
+        self._power_all_busy = True
+        self._draw_power_all_btn()
+        serials = [c.serial for c in targets]
 
         def worker() -> None:
-            ok, msg = disconnect_bluetooth_controller(serial)
+            ok_count = 0
+            for serial in serials:
+                ok, _msg = disconnect_bluetooth_controller(serial)
+                if ok:
+                    ok_count += 1
             if not self._closed:
-                self.root.after(
-                    0,
-                    lambda: self._after_power_off(name, ok, msg),
-                )
+                self.root.after(0, lambda: self._after_power_off_all(ok_count, len(serials)))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _after_power_off(self, name: str, ok: bool, msg: str) -> None:
+    def _after_power_off_all(self, ok_count: int, total: int) -> None:
         if self._closed:
             return
-        if ok:
-            self.footer_left.configure(text=f"{name}: desligando...")
+        self._power_all_busy = False
+        self._draw_power_all_btn()
+        if ok_count > 0:
+            self.footer_left.configure(
+                text=f"Desligando {ok_count} controle{'s' if ok_count != 1 else ''}..."
+            )
             self.root.after(700, self.refresh_async)
         else:
-            self.footer_left.configure(text=f"{name}: {msg}")
-            for card in self._cards:
-                if card._ctrl and card._ctrl.name == name:
-                    card._powering_off = False
+            self.footer_left.configure(text=f"Não foi possível desligar ({total})")
             self.refresh_async()
 
     def _position_bottom_right(self) -> None:
@@ -1001,11 +1076,14 @@ class DS4BatteryApp:
 
         self._ensure_card_count(len(slots))
         connected_count = 0
+        bt_count = 0
         current_paths: set[str] = set()
         for card, ctrl in zip(self._cards, slots):
             card.update_status(ctrl)
             if ctrl.connected:
                 connected_count += 1
+                if ctrl.connection == "Bluetooth" and ctrl.serial:
+                    bt_count += 1
                 if ctrl.path:
                     current_paths.add(ctrl.path)
                     if ctrl.path not in self._applied_paths:
@@ -1013,18 +1091,21 @@ class DS4BatteryApp:
                         self._apply_lightbar_async(ctrl, ctrl.accent)
         self._applied_paths.intersection_update(current_paths)
 
+        if bt_count > 0:
+            self.power_all_btn.pack(side="left", before=self.count_badge, padx=(0, 6))
+        else:
+            self.power_all_btn.pack_forget()
+
         if connected_count == 0:
-            self.count_badge.configure(text="○ Nenhum conectado", fg=TEXT_MUTED, bg="#252730")
+            self._draw_count_badge("○ Nenhum conectado", TEXT_MUTED, "#252730")
             self.ps_dot.delete("all")
             self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_OFFLINE, outline="")
         elif connected_count == 1:
-            self.count_badge.configure(text="● 1 conectado", fg=COLOR_GREEN, bg="#143228")
+            self._draw_count_badge("● 1 conectado", COLOR_GREEN, "#143228")
             self.ps_dot.delete("all")
             self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_BLUE, outline="")
         else:
-            self.count_badge.configure(
-                text=f"● {connected_count} conectados", fg=COLOR_GREEN, bg="#143228"
-            )
+            self._draw_count_badge(f"● {connected_count} conectados", COLOR_GREEN, "#143228")
             self.ps_dot.delete("all")
             self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_GREEN, outline="")
 

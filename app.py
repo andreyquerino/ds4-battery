@@ -12,6 +12,7 @@ import base64
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
+import math
 from pathlib import Path
 import sys
 import threading
@@ -27,6 +28,7 @@ from ds4_hid import (
     rename_controller_slot,
     set_controller_lightbar,
     set_slot_color,
+    watch_touchpad_clicks,
 )
 
 APP_DIR = Path(__file__).resolve().parent
@@ -103,6 +105,34 @@ def _apply_win11_dwm(hwnd: int) -> None:
         pass
 
 
+def _enable_taskbar_minimize(hwnd: int) -> None:
+    """Permite minimizar janela overrideredirect para a Barra de Tarefas do Windows."""
+    try:
+        user32 = ctypes.windll.user32
+        GWL_STYLE = -16
+        GWL_EXSTYLE = -20
+        WS_MINIMIZEBOX = 0x00020000
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_TOOLWINDOW = 0x00000080
+        SWP_FLAGS = 0x0027  # SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED
+
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_long.restype = ctypes.c_ssize_t
+        set_long.restype = ctypes.c_ssize_t
+
+        style = get_long(hwnd, GWL_STYLE)
+        set_long(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX)
+
+        ex_style = get_long(hwnd, GWL_EXSTYLE)
+        ex_style = (ex_style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+        set_long(hwnd, GWL_EXSTYLE, ex_style)
+
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
+    except Exception:
+        pass
+
+
 def _focus_existing_window() -> bool:
     """Se o pop-up já estiver aberto, traz ele para frente em vez de abrir duplicado."""
     try:
@@ -147,21 +177,70 @@ def _rounded_rect(
     r = min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0)
     if r <= 0:
         return canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
-    pts = [
-        x1 + r, y1,
-        x2 - r, y1,
-        x2, y1,
-        x2, y1 + r,
-        x2, y2 - r,
-        x2, y2,
-        x2 - r, y2,
-        x1 + r, y2,
-        x1, y2,
-        x1, y2 - r,
-        x1, y1 + r,
-        x1, y1,
+    steps = 10
+    pts: list[float] = []
+    # Top-right, bottom-right, bottom-left, top-left circular arcs
+    corners = [
+        (x2 - r, y1 + r, -math.pi / 2, 0.0),
+        (x2 - r, y2 - r, 0.0, math.pi / 2),
+        (x1 + r, y2 - r, math.pi / 2, math.pi),
+        (x1 + r, y1 + r, math.pi, 3 * math.pi / 2),
     ]
-    return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kwargs)
+    for cx, cy, a0, a1 in corners:
+        for i in range(steps + 1):
+            ang = a0 + (a1 - a0) * (i / steps)
+            pts.extend((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    return canvas.create_polygon(pts, smooth=False, **kwargs)
+
+
+def _rounded_left_strip(
+    canvas: tk.Canvas,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    r: float,
+    strip_w: float,
+    **kwargs,
+) -> int:
+    """Desenha a faixa lateral esquerda rente à borda e recortada nos cantos arredondados."""
+    r = min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0)
+    right_x = min(x1 + strip_w, x2)
+    if r <= 0:
+        return canvas.create_rectangle(x1, y1, right_x, y2, **kwargs)
+    steps = 10
+    pts: list[float] = []
+    # Borda direita reta da faixa
+    dx = max(0.0, right_x - x1)
+    if dx < r:
+        # Canto superior termina antes do fim do arco
+        dy = math.sqrt(max(0.0, r * r - (r - dx) ** 2))
+        top_y = y1 + (r - dy)
+        bot_y = y2 - (r - dy)
+        a_top_end = math.atan2(-(r - dy), -(r - dx))
+        # Arco superior esquerdo (do encontro com right_x até 180 deg)
+        for i in range(steps + 1):
+            ang = -math.pi / 2 - (math.pi / 2) * (i / steps)
+            px = (x1 + r) + r * math.cos(ang)
+            if px <= right_x + 0.05:
+                pts.extend((px, (y1 + r) + r * math.sin(ang)))
+        # Arco inferior esquerdo
+        for i in range(steps + 1):
+            ang = math.pi - (math.pi / 2) * (i / steps)
+            px = (x1 + r) + r * math.cos(ang)
+            if px <= right_x + 0.05:
+                pts.extend((px, (y2 - r) + r * math.sin(ang)))
+        pts.extend((right_x, bot_y, right_x, top_y))
+    else:
+        pts.extend((right_x, y1, x1 + r, y1))
+        for i in range(steps + 1):
+            ang = 3 * math.pi / 2 - (math.pi / 2) * (i / steps)
+            pts.extend(((x1 + r) + r * math.cos(ang), (y1 + r) + r * math.sin(ang)))
+        for i in range(steps + 1):
+            ang = math.pi - (math.pi / 2) * (i / steps)
+            pts.extend(((x1 + r) + r * math.cos(ang), (y2 - r) + r * math.sin(ang)))
+        pts.extend((x1 + r, y2, right_x, y2))
+    return canvas.create_polygon(pts, smooth=False, **kwargs)
 
 
 def _icon_key_for_controller(ctrl: ControllerStatus) -> str:
@@ -455,7 +534,7 @@ class ControllerCard(tk.Frame):
             return
         c.itemconfigure(self._card_win, width=max(100, w - self._left_pad - self._right_pad))
         c.delete("bg")
-        r = 8.0 * self._scale
+        r = 6.0 * self._scale
         _rounded_rect(
             c,
             1,
@@ -464,21 +543,34 @@ class ControllerCard(tk.Frame):
             h - 1,
             r,
             fill=self._card_bg,
-            outline=self._border_col,
-            width=1,
+            outline="",
             tags="bg",
         )
-        # Barra lateral arredondada dentro do card
-        bar_w = max(3, int(3.5 * self._scale))
-        _rounded_rect(
+        # Barra lateral rente à borda, recortada nos cantos arredondados (igual ao SVG)
+        bar_w = 4.0 * self._scale
+        _rounded_left_strip(
             c,
-            3,
-            7,
-            3 + bar_w,
-            h - 7,
-            bar_w / 2.0,
+            1,
+            1,
+            w - 1,
+            h - 1,
+            r,
+            bar_w,
             fill=self._accent_col,
             outline="",
+            tags="bg",
+        )
+        # Borda arredondada sutil por cima
+        _rounded_rect(
+            c,
+            1,
+            1,
+            w - 1,
+            h - 1,
+            r,
+            fill="",
+            outline=self._border_col,
+            width=1,
             tags="bg",
         )
         c.tag_lower("bg")
@@ -697,17 +789,21 @@ class DS4BatteryApp:
         self._closed = False
         self._cards: list[ControllerCard] = []
         self._applied_paths: set[str] = set()
+        self._touchpad_watchers: dict[str, threading.Event] = {}
 
         self._load_icons()
         self._build_ui()
         self._position_bottom_right()
 
-        # Aplica DWM nativo do Win11 após mapear janela
+        # Aplica DWM nativo do Win11 e habilita minimizar na Barra de Tarefas
         self.root.update_idletasks()
+        self._hwnd = 0
         try:
             hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            self._hwnd = hwnd
             ctypes.windll.user32.SetWindowTextW(hwnd, WINDOW_TITLE)
             _apply_win11_dwm(hwnd)
+            _enable_taskbar_minimize(hwnd)
         except Exception:
             pass
 
@@ -759,22 +855,10 @@ class DS4BatteryApp:
         self.header.pack(fill="x", padx=pad, pady=(int(12 * self.scale), int(8 * self.scale)))
         self._bind_drag(self.header)
 
-        # Lado esquerdo do cabeçalho: ícone + título
+        # Lado esquerdo do cabeçalho: título
         title_box = tk.Frame(self.header, bg=BG_HEADER)
         title_box.pack(side="left")
         self._bind_drag(title_box)
-
-        self.ps_dot = tk.Canvas(
-            title_box,
-            width=10,
-            height=10,
-            bg=BG_HEADER,
-            bd=0,
-            highlightthickness=0,
-        )
-        self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_BLUE, outline="")
-        self.ps_dot.pack(side="left", padx=(0, 8))
-        self._bind_drag(self.ps_dot)
 
         self.title_lbl = tk.Label(
             title_box,
@@ -786,13 +870,13 @@ class DS4BatteryApp:
         self.title_lbl.pack(side="left")
         self._bind_drag(self.title_lbl)
 
-        # Lado direito do cabeçalho: badge contagem + desligar todos + botões
+        # Lado direito do cabeçalho: desligar todos + badge contagem + fechar
         actions = tk.Frame(self.header, bg=BG_HEADER)
         actions.pack(side="right")
 
         self.power_all_btn = tk.Canvas(
             actions,
-            width=int(78 * self.scale),
+            width=int(72 * self.scale),
             height=int(22 * self.scale),
             bg=BG_HEADER,
             bd=0,
@@ -808,7 +892,7 @@ class DS4BatteryApp:
 
         self.count_badge = tk.Canvas(
             actions,
-            width=int(112 * self.scale),
+            width=int(96 * self.scale),
             height=int(22 * self.scale),
             bg=BG_HEADER,
             bd=0,
@@ -817,8 +901,10 @@ class DS4BatteryApp:
         self._draw_count_badge("Verificando...", TEXT_SECONDARY, "#262933")
         self.count_badge.pack(side="left", padx=(0, 6))
 
-        self.refresh_btn = self._make_icon_btn(actions, "↻", self.refresh_async, "Atualizar (F5)")
-        self.refresh_btn.pack(side="left", padx=(0, 3))
+        self.min_btn = self._make_icon_btn(
+            actions, "—", self.minimize, "Minimizar para a barra de tarefas"
+        )
+        self.min_btn.pack(side="left", padx=(0, 2))
 
         self.close_btn = self._make_icon_btn(
             actions, "✕", self.close, "Fechar (Esc)", hover_bg="#7F1D1D", hover_fg="#FCA5A5"
@@ -907,10 +993,10 @@ class DS4BatteryApp:
     def _draw_count_badge(self, text: str, fg: str, bg: str) -> None:
         c = self.count_badge
         c.delete("all")
-        w = max(int(108 * self.scale), len(text) * int(6.5 * self.scale) + int(18 * self.scale))
+        w = max(int(96 * self.scale), len(text) * int(6.2 * self.scale) + int(16 * self.scale))
         h = int(22 * self.scale)
         c.configure(width=w, height=h)
-        _rounded_rect(c, 0, 0, w, h, 6 * self.scale, fill=bg, outline="")
+        _rounded_rect(c, 0, 0, w, h, 4 * self.scale, fill=bg, outline="")
         c.create_text(
             w / 2.0,
             h / 2.0,
@@ -922,7 +1008,7 @@ class DS4BatteryApp:
     def _draw_power_all_btn(self) -> None:
         c = self.power_all_btn
         c.delete("all")
-        w = int(78 * self.scale)
+        w = int(72 * self.scale)
         h = int(22 * self.scale)
         c.configure(width=w, height=h)
         if self._power_all_busy:
@@ -931,7 +1017,7 @@ class DS4BatteryApp:
             bg, fg, txt = "#45222C", "#FCA5A5", "⏻ Desligar"
         else:
             bg, fg, txt = "#2D1F26", "#F87171", "⏻ Desligar"
-        _rounded_rect(c, 0, 0, w, h, 6 * self.scale, fill=bg, outline="")
+        _rounded_rect(c, 0, 0, w, h, 4 * self.scale, fill=bg, outline="")
         c.create_text(
             w / 2.0,
             h / 2.0,
@@ -1050,7 +1136,6 @@ class DS4BatteryApp:
         if self._polling or self._closed:
             return
         self._polling = True
-        self.refresh_btn.configure(fg=COLOR_CYAN)
 
         def worker() -> None:
             try:
@@ -1066,7 +1151,6 @@ class DS4BatteryApp:
         self._polling = False
         if self._closed:
             return
-        self.refresh_btn.configure(fg=TEXT_SECONDARY)
 
         if not slots:
             slots = [
@@ -1089,7 +1173,27 @@ class DS4BatteryApp:
                     if ctrl.path not in self._applied_paths:
                         self._applied_paths.add(ctrl.path)
                         self._apply_lightbar_async(ctrl, ctrl.accent)
+                    if ctrl.path not in self._touchpad_watchers:
+                        stop_ev = threading.Event()
+                        self._touchpad_watchers[ctrl.path] = stop_ev
+                        p, v, pd = ctrl.path, ctrl.vid, ctrl.pid
+                        threading.Thread(
+                            target=watch_touchpad_clicks,
+                            args=(
+                                p,
+                                stop_ev,
+                                lambda path=p: self.root.after(0, lambda: self._cycle_color_for_path(path))
+                                if not self._closed
+                                else None,
+                                v,
+                                pd,
+                            ),
+                            daemon=True,
+                        ).start()
         self._applied_paths.intersection_update(current_paths)
+        for stale_path in list(self._touchpad_watchers):
+            if stale_path not in current_paths:
+                self._touchpad_watchers.pop(stale_path).set()
 
         if bt_count > 0:
             self.power_all_btn.pack(side="left", before=self.count_badge, padx=(0, 6))
@@ -1098,16 +1202,10 @@ class DS4BatteryApp:
 
         if connected_count == 0:
             self._draw_count_badge("○ Nenhum conectado", TEXT_MUTED, "#252730")
-            self.ps_dot.delete("all")
-            self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_OFFLINE, outline="")
         elif connected_count == 1:
             self._draw_count_badge("● 1 conectado", COLOR_GREEN, "#143228")
-            self.ps_dot.delete("all")
-            self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_BLUE, outline="")
         else:
             self._draw_count_badge(f"● {connected_count} conectados", COLOR_GREEN, "#143228")
-            self.ps_dot.delete("all")
-            self.ps_dot.create_oval(1, 1, 9, 9, fill=COLOR_GREEN, outline="")
 
         now_str = datetime.now().strftime("%H:%M:%S")
         self.footer_left.configure(text=f"Atualizado às {now_str} • Auto (3s)")
@@ -1124,8 +1222,40 @@ class DS4BatteryApp:
         self.refresh_async()
         self._schedule_auto_refresh()
 
+    def _cycle_color_for_path(self, path: str) -> None:
+        if self._closed:
+            return
+        preset_hexes = [h.upper() for _, h in LIGHTBAR_PRESETS]
+        for card in self._cards:
+            ctrl = card._ctrl
+            if ctrl and ctrl.connected and ctrl.path == path:
+                cur = ctrl.accent.upper()
+                if cur in ("#0044FF", "#3B82F6"):
+                    cur = "#0000FF"
+                try:
+                    idx = preset_hexes.index(cur)
+                    nxt = preset_hexes[(idx + 1) % len(preset_hexes)]
+                except ValueError:
+                    nxt = preset_hexes[0]
+                card._pick_color(nxt)
+                break
+
+    def minimize(self) -> None:
+        """Minimiza para a barra de tarefas mantendo Touchpad e leitura ativos."""
+        try:
+            hwnd = self._hwnd or (
+                ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            )
+            SW_MINIMIZE = 6
+            ctypes.windll.user32.ShowWindow(hwnd, SW_MINIMIZE)
+        except Exception:
+            pass
+
     def close(self) -> None:
         self._closed = True
+        for ev in self._touchpad_watchers.values():
+            ev.set()
+        self._touchpad_watchers.clear()
         try:
             self.root.destroy()
         except Exception:

@@ -937,6 +937,78 @@ def get_controller_slots(min_slots: int = 2) -> list[ControllerStatus]:
     return results
 
 
+def is_touchpad_clicked(data: bytes, vid: int = SONY_VID, pid: int = 0x09CC) -> bool:
+    """Retorna True se o botão do Touchpad estiver pressionado no pacote HID."""
+    if not data:
+        return False
+    rep_id = data[0]
+    is_dualsense = vid == SONY_VID and pid in DUALSENSE_PIDS
+    if is_dualsense:
+        if rep_id == 0x31 and len(data) > 11:
+            return bool(data[11] & 0x02)
+        if rep_id == 0x01 and len(data) > 10:
+            return bool(data[10] & 0x02)
+        return False
+    # DualShock 4 (original e genéricos)
+    if rep_id == 0x11 and len(data) > 9:
+        return bool(data[9] & 0x02)
+    if rep_id == 0x01 and len(data) > 7:
+        return bool(data[7] & 0x02)
+    return False
+
+
+def watch_touchpad_clicks(
+    path: str,
+    stop_event,
+    on_click,
+    vid: int = SONY_VID,
+    pid: int = 0x09CC,
+) -> None:
+    """Escuta cliques no botão do Touchpad em background sem bloquear jogos."""
+    handle = kernel32.CreateFileW(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        return
+
+    try:
+        ppd = ctypes.c_void_p()
+        caps = HIDP_CAPS()
+        in_len = 547 if "{00001124-" in path.lower() else 64
+        if hid.HidD_GetPreparsedData(handle, ctypes.byref(ppd)):
+            try:
+                if hid.HidP_GetCaps(ppd, ctypes.byref(caps)) >= 0 and caps.InputReportByteLength > 0:
+                    in_len = caps.InputReportByteLength
+            finally:
+                hid.HidD_FreePreparsedData(ppd)
+
+        hid.HidD_FlushQueue(handle)
+        prev_pressed = False
+        last_click_ts = 0.0
+
+        while not stop_event.is_set():
+            data = _read_report(handle, in_len, timeout_ms=200)
+            if not data:
+                continue
+            pressed = is_touchpad_clicked(data, vid=vid, pid=pid)
+            now = time.monotonic()
+            if pressed and not prev_pressed and (now - last_click_ts) >= 0.18:
+                last_click_ts = now
+                try:
+                    on_click()
+                except Exception:
+                    pass
+            prev_pressed = pressed
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 if __name__ == "__main__":
     for ctrl in get_controller_slots():
         if ctrl.connected:

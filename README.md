@@ -30,6 +30,7 @@ Este projeto faz essa leitura diretamente via `ctypes` (`setupapi.dll`, `hid.dll
 - **Memória da última leitura:** salva os controles reconhecidos e a última porcentagem lida em `controllers_config.json`.
 - **Nomes personalizados:** clique no nome do controle (`Controle 1 ✎`) para renomeá-lo.
 - **Cor da Lightbar (LED):** clique no ícone do controle ou na bolinha colorida ao lado do nome para escolher entre 9 cores intensas (**Azul, Roxo, Ciano, Verde, Rosa, Vermelho, Laranja, Amarelo, Branco**) ou qualquer cor personalizada no botão **`+`**. O desenho do controle no pop-up acompanha a cor escolhida, e ela fica salva para ser aplicada automaticamente ao conectar!
+- **Trocar cor pelo Touchpad:** com o pop-up aberto, clicar no botão do **Touchpad** no controle alterna automaticamente o LED dele pelas 9 cores principais do painel.
 - **Desligar controles com 1 clique:** quando houver controles conectados via Bluetooth, aparece o botão **`⏻ Desligar`** no cabeçalho — ao clicar, o Windows encerra a conexão Bluetooth de todos os controles de uma vez e eles desligam sozinhos em ~2 segundos (sem precisar segurar o botão PS por 30s).
 - **Modo Terminal (`--cli` / `--cor` / `--desligar`):** exibe barras de bateria coloridas direto no PowerShell/CMD, muda a cor do LED ou desliga o controle pelo terminal.
 - **Ícones gerados via código:** o script `generate_assets.py` desenha os ícones `.png` e `.ico` do DualShock 4 matematicamente, sem precisar de arquivos externos.
